@@ -1,5 +1,5 @@
 window.TOKI_LIVE_STAMP = {
-  "hash": "2528f3c",
-  "hashFull": "2528f3cdcfa66540f49c31f48e18dcebb9ed7680",
-  "subject": "QA: 2026-11-05 Use faded colors on non- pattern backgrounds (pass 2)"
+  "hash": "f7138f2",
+  "hashFull": "f7138f2fe02e51357c17f2d4ab6af4782ddf90b4",
+  "subject": "Checkpoint Toki-Dash, guarded inventory saves and verified Git pushes"
 };
