@@ -43,3 +43,6 @@ backups/sheet-snapshots/Menu-sheet-*.zip
 
 # Huge design masters (over GitHub 100MB limit)
 *.psd
+
+# Built locally from mac/ by scripts/build_dash.sh
+Toki-Dash.app/

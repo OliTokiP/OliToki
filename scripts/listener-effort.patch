@@ -1,0 +1,229 @@
+--- listener.py
++++ listener.py
+@@ -703,22 +703,102 @@
+     if raw in TICKET_MODELS:
+         return {"auto": False, "models": [raw]}
+     return {"auto": True, "models": []}
++
++
++CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"]
++MODEL_CHOICES = {"Codex": "Codex (default)", **{
++    "Codex-"+level: "Codex · "+("Extra high" if level == "xhigh" else ("Light" if level == "low" else level.title()))
++    for level in CODEX_EFFORTS
++}, "grok-auto": "Grok (auto)", **{m: m for m in MODELS}}
++
++
++def disabled_choices():
++    """Model support and subscription access are separate. Cache only disabled labels."""
++    import threading
++    cache = STATE_DIR / "ticket-effort-limits.json"
++    try:
++        if 0 <= time.time() - cache.stat().st_mtime < 300:
++            limits = json.loads(cache.read_text())
++            if isinstance(limits, dict):
++                return limits
++    except (OSError, ValueError):
++        pass
++    fallback = {"Codex-"+e: "Access unknown" for e in CODEX_EFFORTS[2:]}
++    try:
++        with subprocess.Popen([codex_bin(), "app-server"], stdin=subprocess.PIPE,
++                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
++            timer = threading.Timer(4, proc.kill)
++            timer.start()
++            def request(i, method, params):
++                print(json.dumps(dict(id=i, method=method, params=params)), file=proc.stdin, flush=True)
++                for line in proc.stdout:
++                    reply = json.loads(line)
++                    if reply.get("id") == i:
++                        return reply["result"]
++                raise ValueError("No response")
++            try:
++                request(1, "initialize", {"clientInfo": {"name":"toki","version":"1"}})
++                plan = request(2, "account/read", {})["account"]["planType"]
++                models = request(3, "model/list", {})["data"]
++                config = request(4, "config/read", {})["config"]
++            finally:
++                timer.cancel()
++                proc.terminate()
++        name = config.get("model")
++        model = next(m for m in models if (m["model"] == name if name else m["isDefault"]))
++        supported = {x["reasoningEffort"] for x in model["supportedReasoningEfforts"]}
++        limits = {} if plan in ("plus", "pro") else fallback.copy()
++        if plan == "plus":
++            limits["Codex-ultra"] = "Requires Pro"
++        limits.update({"Codex-"+e:"Unsupported by model" for e in CODEX_EFFORTS if e not in supported})
++    except (OSError, ValueError, KeyError, StopIteration, TypeError):
++        return fallback
++    try:
++        cache.parent.mkdir(exist_ok=True, parents=True)
++        cache.write_text(json.dumps(limits))
++    except OSError:
++        pass
++    return limits
++
++
++def model_error(choice):
++    if choice and choice in MODEL_CHOICES and choice.startswith("Codex-"):
++        return disabled_choices().get(choice)
+ 
+ 
++def ticket_choice(text):
++    model = display_model_name(text)
++    level = parse_frontmatter(text).get("effort")
++    return "Codex-"+level if model == "Codex" and level in CODEX_EFFORTS else model
++
++
++def split_choice(choice):
++    if choice in MODEL_CHOICES and choice.startswith("Codex-"):
++        return "Codex", choice[6:]
++    return choice, "default"
++
++
+ def model_switcher_html(selected: str = "Auto") -> str:
+     """Same radios as New Ticket. Used on latest Feedback too."""
+-    opts = TICKET_MODELS
+-    if selected not in opts:
++    limits = disabled_choices()
++    opts = MODEL_CHOICES
++    if selected not in opts or selected in limits:
+         selected = "Codex"
+-    labels = {"Codex": "Codex (default)", "grok-auto": "Grok (auto)"}
++    labels = MODEL_CHOICES
+     radios = []
+     for val in opts:
+         chk = " checked" if val == selected else ""
++        label = labels[val]
++        style = ""
++        if val in limits:
++            chk = " disabled"
++            label += " · " + limits[val]
++            style = ' style="opacity:.5;cursor:not-allowed"' 
+         radios.append(
+-            f'<label class=pick><input type=radio name=model value="{escape(val)}"{chk}> {escape(labels.get(val, val))}</label>'
++            f'<label class=pick{style}><input type=radio name=model value="{escape(val)}"{chk}> {escape(label)}</label>'
+         )
+     return (
+-        '<div class=lab>Provider and model</div>'
++        '<div class=lab>Model and reasoning effort</div>'
+         f'<div class=picks id=model-picks>{"".join(radios)}</div>'
+     )
+ 
+@@ -3564,6 +3644,8 @@
+ 
+ 
+ def create_ticket_from_form(fields: dict, attachments: list[dict] | None = None) -> tuple[Path | None, str]:
++    if error := model_error(fields.get("model")):
++        return None, error
+     kind = "feature" if fields.get("type") == "feature" else "ticket"
+     raw_title = (fields.get("title") or "").strip()
+     if not raw_title:
+@@ -3590,7 +3672,7 @@
+             queued = str(qraw).lower() in TRUEISH
+         else:
+             queued = True
+-    model_raw = (fields.get("model") or "").strip()
++    model_raw, effort = split_choice((fields.get("model") or "").strip())
+     model_sel = {"auto": True, "models": []}
+     if model_raw and model_raw.lower() not in ("auto", ""):
+         picked = [m.strip() for m in model_raw.split(",") if m.strip() in TICKET_MODELS]
+@@ -3653,6 +3735,8 @@
+         piggyback=piggyback,
+         scope=scope_names,
+     )
++    if effort != "default":
++        body = set_frontmatter_key(body, "effort", effort)
+     write_text_retry(path, body)
+     add_index_row(index, surface, path.stem, version, "open")
+     log(
+@@ -3678,6 +3762,8 @@
+     (keeping the original creation date prefix), update wiki refs, and use the new stem for any attachments added in this save.
+     Preserves Loop/Pass/Feedback/footer. Returns (final Path, list of auto-name refs) on success or error str on failure.
+     """
++    if error := model_error(fields.get("model")):
++        return error
+     try:
+         text = read_text_retry(path)
+     except OSError:
+@@ -3802,6 +3888,8 @@
+     )
+     model = fields.get("model")
+     if model is not None:
++        model, effort = split_choice(model)
++        text = set_frontmatter_key(text, "effort", effort)
+         sel = sel_from_form_model(model)
+         text = ensure_single_footer(text, queued=push_was_checked(text), sel=sel)
+ 
+@@ -4852,7 +4940,7 @@
+                 bits.append(f'<div class="att-row" data-ref="{ref_esc}"><span style="flex:0 0 auto;">📄</span><a style="flex:1;min-width:0;" href="{url}" target="_blank" rel="noopener noreferrer">{disp}</a><span style="margin:0 .25rem;">({kb}k)</span><button type="button" class="x-btn x-existing" data-ref="{ref_esc}" title="Remove attachment">×</button></div>')
+         bits.append("</div>")
+         attach_html = "".join(bits)
+-    cur_model = display_model_name(t.get("text", ""))
++    cur_model = ticket_choice(t.get("text", ""))
+     flash_html = f'<p style="color:#166534;font-size:.9rem;margin:.25rem 0;">{escape(flash)}</p>' if flash else ''
+     piggy_html = piggyback_pill_html(t.get("piggyback") or "")
+     piggy_line = f'<p class="sub">{piggy_html}</p>' if piggy_html else ""
+@@ -5633,6 +5721,8 @@
+     model: str | None = None,
+     removes: list[str] | None = None,
+ ) -> str:
++    if error := model_error(model):
++        return error
+     if queue and close:
+         return "bad op"
+     if n < 0 or n > 40:
+@@ -5643,6 +5733,9 @@
+         text = read_text_retry(path)
+     except OSError:
+         return "read fail"
++    if model is not None:
++        model, effort = split_choice(model)
++        text = set_frontmatter_key(text, "effort", effort)
+     if n >= 1:
+         if not re.search(rf"(?m)^### Feedback {n}\s*$", text):
+             text = ensure_loop_form(text)
+@@ -6360,7 +6453,7 @@
+     fb_atts = feedback_existing_atts(path, fb_raw) if fb_n else []
+     editor_html = (
+         build_feedback_form_html(
+-            fb_n, fb_plain, display_model_name(text), existing_atts=fb_atts
++            fb_n, fb_plain, ticket_choice(text), existing_atts=fb_atts
+         )
+         if reviewable and fb_n
+         else ""
+@@ -6373,7 +6466,7 @@
+         "passes": passes,
+         "current_fb": fb_n,
+         "session": ticket_session_live(stem),
+-        "model": display_model_name(text),
++        "model": ticket_choice(text),
+         "fb_body": fb_plain,
+         "reviewable": reviewable,
+         "show_fb": reviewable,
+@@ -6716,7 +6809,7 @@
+             build_feedback_form_html(
+                 fb_n,
+                 current_plain or locked_text,
+-                display_model_name(text),
++                ticket_choice(text),
+                 existing_atts=fb_atts,
+             )
+             if has_fb
+@@ -6726,7 +6819,7 @@
+ <div id="editor" style="display:none;">{ready_view}</div>'''
+     elif has_fb:
+         ready_view = build_feedback_form_html(
+-            fb_n, current_plain, display_model_name(text), existing_atts=fb_atts
++            fb_n, current_plain, ticket_choice(text), existing_atts=fb_atts
+         )
+         editor = f'''<div id="locked-editor" style="display:none;"></div>
+ <div id="editor" style="display:block;">{ready_view}</div>'''
+@@ -10964,6 +11057,9 @@
+             args += ["--approve-for-me"]
+     if "--approve-for-me" not in args:
+         args += ["--sandbox", "workspace-write"]
++    effort = parse_frontmatter(read_text_retry(ticket)).get("effort")
++    if effort in CODEX_EFFORTS and not model_error("Codex-"+effort):
++        args += ["-c", f'model_reasoning_effort="{effort}"']
+     args += ["-C", str(repo)]
+     for folder in dict.fromkeys([ticket.parent, HERE]):
+         args.extend(["--add-dir", str(folder)])

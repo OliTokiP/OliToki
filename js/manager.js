@@ -171,12 +171,14 @@
     }
   }
   function writeLastPaint(p) {
+    if (sandbox) return;
     if (!p || !p.main) return;
     try {
       localStorage.setItem(LAST_PAINT_KEY, JSON.stringify(p));
     } catch (e) {}
   }
   function applyLastPaintOverlay() {
+    if (sandbox) return;
     var lp = readLastPaint();
     if (!lp || !lp.main) return false;
     var root = document.documentElement;
@@ -189,6 +191,7 @@
     return true;
   }
   function captureLastPaint() {
+    if (sandbox) return;
     var t = currentTheme();
     var name = state.draft && state.draft.themeName ? state.draft.themeName : (t.name || "");
     var p = {
@@ -278,34 +281,13 @@
     return list[0] || { id: "restaurant", name: "Restaurant Copy", sheetId: "" };
   }
 
-  var CATALOG_STORAGE_KEY = "tokiManagerCatalog";
 
-  function urlHasBetaFlag() {
-    try {
-      if (new URLSearchParams(location.search || "").has("beta")) return true;
-    } catch (e) {}
-    var raw = (location.hash || "").replace(/^#/, "");
-    var qi = raw.indexOf("?");
-    if (qi >= 0) {
-      try {
-        if (new URLSearchParams(raw.slice(qi + 1)).has("beta")) return true;
-      } catch (e2) {}
-    }
-    return false;
-  }
 
-  function isBetaCatalog() {
-    var src = dataSource();
-    return !!(src && src.id === "beta");
-  }
-
-  function managerBetaFeatures() {
-    return urlHasBetaFlag() || isBetaCatalog();
-  }
+  var sandbox = new URLSearchParams(location.search).get("sandbox") === "1";
+  var nativeSandbox = sandbox && new URLSearchParams(location.search).get("native") === "1";
 
   function itemEditorEnabled() {
     // Edit Item / Create Item / Edit Image ship on Restaurant Copy.
-    // Announcements editor stays behind managerBetaFeatures().
     return true;
   }
 
@@ -353,61 +335,10 @@
     });
   }
 
-  function showManagerBetaBadge() {
-    const badge = document.getElementById("beta-badge");
-    if (!badge) return;
-    const show = managerBetaFeatures();
-    badge.hidden = !show;
-    if (show) {
-      console.log("%cManager beta indicator badge shown", "color:#e74c3c;font-weight:700");
-    }
-  }
-
-  function withBetaFlag(href) {
-    var s = String(href || "").trim();
-    if (!s) return s;
-    if (/(?:\?|&)beta(?:&|=|$)/i.test(s)) return s;
-    return s + (s.indexOf("?") >= 0 ? "&" : "?") + "beta";
-  }
-
-  function displayPermalink(raw) {
-    var href = String(raw || "").trim();
-    if (!href) return "";
-    if (isBetaCatalog()) return withBetaFlag(href);
-    return href;
-  }
-
-  function setBetaQuery(on) {
-    try {
-      var u = new URL(location.href);
-      if (on) u.searchParams.set("beta", "");
-      else u.searchParams.delete("beta");
-      var search = u.search.replace(/\?beta=&/, "?beta&").replace(/&beta=&/g, "&beta&");
-      if (search === "?beta=") search = "?beta";
-      if (search.slice(-6) === "&beta=") search = search.slice(0, -1);
-      var href = u.pathname + search + (location.hash || "");
-      if (href !== location.pathname + location.search + location.hash) {
-        history.replaceState(null, "", href);
-      }
-    } catch (e) {}
-  }
-
-  function persistCatalogChoice(id) {
-    try {
-      sessionStorage.setItem(CATALOG_STORAGE_KEY, id || "");
-    } catch (e) {}
-    setBetaQuery(id === "beta");
-    showManagerBetaBadge();
-  }
+  function displayPermalink(raw) { return String(raw || "").trim(); }
 
   function editorSourceId() {
-    if (urlHasBetaFlag()) return "beta";
-    try {
-      var stored = sessionStorage.getItem(CATALOG_STORAGE_KEY);
-      if (stored) return stored;
-    } catch (e) {}
-    if (state.draft && state.draft.dataSource) return state.draft.dataSource;
-    return "restaurant";
+    return state.draft && state.draft.dataSource;
   }
 
   function catalogIdOf(name) {
@@ -500,25 +431,6 @@
       );
     }
     state.catalogSettings = rows;
-  }
-
-  function adoptCatalog(id) {
-    var src = null;
-    var i;
-    var list = D.dataSources || [];
-    for (i = 0; i < list.length; i++) {
-      if (list[i].id === id || list[i].name === id) {
-        src = list[i];
-        break;
-      }
-    }
-    var want = src ? src.id : id;
-    state.draft.dataSource = want;
-    if (state.committed) state.committed.dataSource = want;
-    persistCatalogChoice(want);
-    applyChromeToState(findCatalogChrome(want), true);
-    applyTheme();
-    loadSheet({ force: true, sourceId: want });
   }
 
   function themeStatusName() {
@@ -804,12 +716,6 @@
       "<p>" +
       escapeHtml(envLine) +
       "</p>" +
-      "<p>Data Source: " +
-      escapeHtml(dataSource().name) +
-      "</p>" +
-      (managerBetaFeatures()
-        ? "<p>Manager beta features: on</p>"
-        : "") +
       "<p>Current Theme: " +
       escapeHtml(themeStatusName()) +
       "</p>" +
@@ -1017,11 +923,6 @@
   function screenSystem() {
     var sysRows =
       row({
-        key: "dataSource",
-        label: "Data Source",
-        value: dataSource().name,
-      }) +
-      row({
         key: "requireRestart",
         label: "Require restart to update?",
         value: labelOf(D.yesNo, state.draft.requireRestart),
@@ -1072,7 +973,8 @@
   function screenMenu() {
     var items = '<div class="nav-wrap"><div class="nav-list bounce-inner">';
     items +=
-      '<button class="nav-item" type="button" data-act="go" data-to="style">Style and Theme</button>';
+      '<button class="nav-item" type="button" data-act="go" data-to="style">Style and Theme</button>' +
+      '<button class="nav-item" type="button" data-act="sandbox">Theme Sandbox</button>';
     D.boards.forEach(function (b) {
       var label =
         (b.number ? b.number + ". " : "") + (b.menuTitle || b.title);
@@ -1145,6 +1047,7 @@
     return {
       name: String(it.name || ""),
       row: it.row ? it.row : 0,
+      snapshot: it.snapshot || "",
       price1: String(it.price1 || ""),
       price2: String(it.price2 || ""),
       price3: String(it.price3 || ""),
@@ -1301,18 +1204,6 @@
         '<div class="soon-body"><h2 class="soon-title">Unknown board</h2></div></section>'
       );
     }
-    if (isAnnouncementsBoard(b) && !managerBetaFeatures()) {
-      var soonTitle =
-        (b.number ? b.number + ". " : "") + (b.menuTitle || b.title || "Announcements");
-      return (
-        '<section class="screen screen-soon">' +
-        header(soonTitle) +
-        '<div class="soon-body">' +
-        '<h2 class="soon-title">Coming Soon</h2>' +
-        '<p class="soon-sub">Announcements editor is out of scope this pass.</p>' +
-        "</div></section>"
-      );
-    }
     var title =
       (b.number ? b.number + ". " : "") + (b.menuTitle || b.title);
     var preview = isAnnouncementsBoard(b) ? "" : previewHtml();
@@ -1462,6 +1353,7 @@
     var d = blankItemDraft(key);
     if (!it) return d;
     d.row = it.row || 0;
+    d.snapshot = it.snapshot;
     d.name = it.name || "";
     d.subtitle = it.subtitle || "";
     d.description = it.description || "";
@@ -1474,6 +1366,7 @@
     d.menuimg = it.menuimg ? clone(it.menuimg) : null;
     d.priceModel = detectPriceModel(it);
     var tokens = [it.price1, it.price2, it.price3];
+    d.originalPrices = tokens.slice();
     if (d.priceModel === "fixed") {
       var tok = parsePriceToken(tokens[0] || "");
       d.price1 = tok.price;
@@ -1557,6 +1450,16 @@
       state.itemCommitted &&
       !eq(itemSnap(state.itemDraft), itemSnap(state.itemCommitted))
     );
+  }
+
+  function pricesForSave(d) {
+    if (d.originalPrices && state.itemCommitted) {
+      var before = itemSnap(state.itemCommitted);
+      var after = itemSnap(d);
+      if (before.priceModel === after.priceModel && before.price1 === after.price1 &&
+          JSON.stringify(before.tiers) === JSON.stringify(after.tiers)) return d.originalPrices;
+    }
+    return collectItemPrices(d);
   }
 
   function collectItemPrices(d) {
@@ -2465,7 +2368,7 @@
       imageName: (item && item.imageName) || "image.webp",
       imageData: display,
     };
-    if (item && item.row) payload.row = item.row;
+    if (item && item.row) { payload.row = item.row; payload.snapshot = item.snapshot; }
     return sheet.writeMedia(payload).then(function (wrote) {
       if (!wrote || !wrote.ok || !wrote.imageCell) {
         throw new Error((wrote && wrote.error) || "Could not host photo");
@@ -2473,6 +2376,7 @@
       if (expectHostedItemImage() && !imageCellIsHosted(wrote.imageCell)) {
         throw new Error("Photo saved in the app but was not hosted for the TVs");
       }
+      if (wrote.snapshot) item.snapshot = wrote.snapshot;
       item.image = wrote.imageCell;
       item.imageData = "";
       if (item.menuimg) item.menuimg.displayData = "";
@@ -2713,10 +2617,11 @@
   function applyItemToBoard(d, excelRow, opts) {
     if (!d || !state.boardDraft) return;
     opts = opts || {};
-    var prices = collectItemPrices(d);
+    var prices = pricesForSave(d);
     var entry = {
       name: String(d.name || "").trim(),
       row: excelRow || d.row || 0,
+      snapshot: d.snapshot,
       price1: prices[0] || "",
       price2: prices[1] || "",
       price3: prices[2] || "",
@@ -2771,7 +2676,7 @@
       toast("Item save needs the Menu Settings server");
       return;
     }
-    var prices = collectItemPrices(d);
+    var prices = pricesForSave(d);
     var payload = {
       sheetId: catalogSheetId(),
       menu: boardMenuId(b),
@@ -2789,7 +2694,7 @@
       imageData: d.imageData || "",
       menuimg: menuimgPayload(d),
     };
-    if (d.row) payload.row = d.row;
+    if (d.row) { payload.row = d.row; payload.snapshot = d.snapshot; }
     state.dialog = null;
     renderDialog();
     state.persistInFlight = true;
@@ -2810,6 +2715,7 @@
         if (!wrote || !wrote.ok) {
           throw new Error((wrote && wrote.error) || "write failed");
         }
+        if (wrote.snapshot) d.snapshot = wrote.snapshot;
         if (wrote.imageCell) d.image = wrote.imageCell;
         if (
           expectHostedItemImage() &&
@@ -2832,7 +2738,7 @@
         state.persistInFlight = false;
         console.warn("Menu Manager item save failed", err);
         var msg = String((err && err.message) || err);
-        if (/restart/.test(msg) || /host/i.test(msg)) {
+        if (/restart|host|reload|inventory/i.test(msg)) {
           state.pendingLeave = null;
           showSaveNotice(msg);
           return;
@@ -2931,7 +2837,7 @@
   function styleRows() {
     var d = state.draft;
     var html = "";
-    html += row({
+    if (!nativeSandbox) html += row({
       key: "theme",
       label: "Theme",
       value: d.themeName,
@@ -3162,13 +3068,13 @@
   function screenStyle() {
     return (
       '<section class="screen screen-style">' +
-      header("Style and Theme") +
+      header(sandbox ? "Sandbox · Preview only" : "Style and Theme") +
       previewHtml() +
       '<div class="style-scroll" id="style-scroll">' +
       '<div class="rows bounce-inner">' +
       styleRows() +
       "</div></div>" +
-      footerBar("New Theme", "create-theme") +
+      (sandbox ? "" : footerBar("New Theme", "create-theme")) +
       "</section>"
     );
   }
@@ -3187,13 +3093,12 @@
     if (state.screen === "board") {
       var existingBoard = els.app.querySelector(".screen-board");
       var draft = state.boardDraft;
-      var wantSoon = isAnnouncementsBoard(draft) && !managerBetaFeatures();
       var shownId = existingBoard
         ? String(existingBoard.getAttribute("data-board-id") || "")
         : "";
       var sameBoard =
         !!(existingBoard && draft && shownId && shownId === String(draft.id));
-      if (existingBoard && sameBoard && !wantSoon) {
+      if (existingBoard && sameBoard) {
         refreshBoardRows();
         applyTheme();
         bindItemReorder();
@@ -3540,65 +3445,6 @@
         },
         set: function (id) {
           state.draft.encoreBg = id;
-        },
-      };
-    }
-    if (key === "dataSource") {
-      return {
-        title: "Data Source",
-        options: D.dataSources.slice()
-          .sort(function (a, b) {
-            function rank(s) {
-              if (s.id === "restaurant") return 0;
-              if (s.id === "beta") return 1;
-              if (s.id === "alpha") return 3;
-              return 2;
-            }
-            var pa = rank(a);
-            var pb = rank(b);
-            if (pa !== pb) return pa - pb;
-            return String(a.name || a.id || "").localeCompare(
-              String(b.name || b.id || "")
-            );
-          })
-          .map(function (s) {
-            return { id: s.id, label: s.name || s.id };
-          }),
-        get: function () {
-          return state.draft.dataSource;
-        },
-        set: function (id) {
-          var src = null;
-          var i;
-          var list = D.dataSources || [];
-          for (i = 0; i < list.length; i++) {
-            if (list[i].id === id || list[i].name === id) {
-              src = list[i];
-              break;
-            }
-          }
-          var here = codeEnv();
-          var want = src && src.env;
-          if (src && src.id === "beta") {
-            adoptCatalog("beta");
-            return;
-          }
-          if (src && want && here !== "local" && want !== here) {
-            var dest = sourceSiteUrl(src);
-            if (dest) {
-              toast("Opening " + (src.name || id) + " on " + want);
-              location.href = dest + "/manager.html" + (location.hash || "#/system");
-              return;
-            }
-            toast(
-              (src.name || id) +
-                " lives on the " +
-                want +
-                " site — ship that branch from Deployer first"
-            );
-            return;
-          }
-          adoptCatalog(src ? src.id : id);
         },
       };
     }
@@ -4531,7 +4377,10 @@
         itemRows[i] && String(itemRows[i].name || "") === String(it.name || "")
           ? itemRows[i]
           : byName[String(it.name || "")];
-      if (hit && hit.row) it.row = hit.row;
+      if (hit && hit.row) {
+        it.row = hit.row;
+        if (hit.snapshot) it.snapshot = hit.snapshot;
+      }
     }
   }
 
@@ -4545,6 +4394,7 @@
     var row = items[idx].row;
     if (row) {
       state.itemDraft.row = row;
+      state.itemDraft.snapshot = items[idx].snapshot;
       if (state.itemCommitted) state.itemCommitted.row = row;
     }
   }
@@ -4650,6 +4500,10 @@
     var wrote = (out && out.wrote) || null;
     var fb = !!(out && out.fb);
     var kind = (out && out.kind) || "";
+    if (wrote && !wrote.ok && wrote.error && /reload|inventory|reorder/i.test(wrote.error)) {
+      showSaveNotice(wrote.error);
+      return;
+    }
     if (!needed || !(wrote && wrote.ok)) {
       showSaveNotice(yesToast(needed, wrote, fb, kind));
       return;
@@ -4800,6 +4654,7 @@
      a pending order write stays in the background — confirmChoice would
      otherwise treat Yes as an item save and close the editor. */
   function maybeAutoSave(quiet) {
+    if (sandbox) return false;
     if (!confirmSaveOff() || !anySaveDirty()) return false;
     if (state.screen === "item") {
       persistBoardOrderQuiet();
@@ -4985,12 +4840,6 @@
     var pickKey = state.picker;
     var wasPresentation = pickKey === "presentation";
     var oldPres = wasPresentation ? state.draft.presentation : null;
-    if (pickKey === "dataSource") {
-      spec.set(id);
-      state.picker = null;
-      renderAll();
-      return;
-    }
     spec.set(id);
     state.picker = null;
     if (state.screen === "item") {
@@ -5357,6 +5206,7 @@
     if (!sheet || typeof sheet.writeItem !== "function" || !b) {
       return Promise.resolve();
     }
+    var itemSaved = false;
     var prevItems = (prevSnap && prevSnap.items) || [];
     var prevByRow = {};
     var prevByName = {};
@@ -5396,7 +5246,7 @@
         imageData: it.imageData || "",
         menuimg: menuimgPayload(it),
       };
-      if (it.row) payload.row = it.row;
+      if (it.row) { payload.row = it.row; payload.snapshot = it.snapshot; }
       var req = Promise.resolve();
       if (it.row) {
         req = assertItemUpdateOk();
@@ -5408,6 +5258,13 @@
           }
           if (wrote.imageCell) it.image = wrote.imageCell;
           if (wrote.row) it.row = wrote.row;
+          if (wrote.snapshot) it.snapshot = wrote.snapshot;
+          // The next board request must compare against the rows just saved.
+          if (prevSnap) {
+            if (isNew) prevItems.push(inventorySnap(it));
+            else if (prev) Object.assign(prev, inventorySnap(it));
+          }
+          itemSaved = true;
           if (
             expectHostedItemImage() &&
             (payload.imageData || (payload.menuimg && payload.menuimg.displayData)) &&
@@ -5428,7 +5285,7 @@
         });
       })(list[i]);
     }
-    return chain;
+    return chain.then(function () { return itemSaved; });
   }
 
   function persistBoardWrite(prevSnap, nextSnap) {
@@ -5464,8 +5321,14 @@
     }
     var nextItems = next.items || itemsSnap(b);
     var prevItems = (prev && prev.items) || [];
-    var itemsChanged = JSON.stringify(nextItems) !== JSON.stringify(prevItems);
+    // A single-item save already persisted its cells. Only send an inventory
+    // block for a structural edit (reorder or removal).
+    var itemsChanged = nextItems.length !== prevItems.length ||
+      nextItems.some(function (it, i) { return it.row !== prevItems[i].row; });
     if (itemsChanged) {
+      payload.expectedInventory = prevItems.map(function (it) {
+        return { row: it.row, snapshot: it.snapshot };
+      });
       payload.items = nextItems;
       payload.pruneItems = true;
       changed = true;
@@ -5522,6 +5385,7 @@
   }
 
   function confirmChoice(val, quiet) {
+    if (sandbox) return;
     if (state.screen === "image") {
       if (val === "yes") {
         state.dialog = null;
@@ -5631,9 +5495,11 @@
       renderDialog();
       if (next) next();
       else if (!quiet) renderAll();
+      var savedItems = false;
       var persist = onBoard
         ? persistDirtyItems(boardPrev)
-            .then(function () {
+            .then(function (saved) {
+              savedItems = saved;
               boardNext = boardSettingsSnap(state.boardDraft);
               applyBoardToCatalog(state.boardDraft);
               rememberBoardSnap(state.boardDraft);
@@ -5647,6 +5513,9 @@
             })
             .then(function (pair) {
             var board = pair[0] || {};
+            if (!board.needed && savedItems) {
+              board = { needed: true, wrote: { ok: true, wroteInventory: true } };
+            }
             var style = pair[1] || {};
             var wrote = Object.assign({}, style.wrote || {}, board.wrote || {});
             if (board.wrote && board.wrote.ok) wrote.wroteBoard = true;
@@ -5708,7 +5577,7 @@
           var boardMsg = String((err && err.message) || err || "");
           showSaveNotice(
             onBoard
-              ? /host/i.test(boardMsg)
+              ? /host|reload|inventory/i.test(boardMsg)
                 ? boardMsg
                 : "Could not write board to sheet — saved for this session"
               : wasSystemDirty
@@ -6816,10 +6685,7 @@
 
   function applyQueryParams() {
     var params = queryParams();
-    if (urlHasBetaFlag()) {
-      state.draft.dataSource = "beta";
-      if (state.committed) state.committed.dataSource = "beta";
-    }
+    if (nativeSandbox) document.documentElement.classList.add("native-sandbox");
     if (params.get("pick")) state.picker = params.get("pick");
     if (params.get("confirm") === "1") state.dialog = "confirm";
     if (params.get("confirmsave") === "yes" || params.get("confirmsave") === "no") {
@@ -6830,7 +6696,7 @@
     if (params.get("theme")) {
       var want = params.get("theme");
       if (D.themes.some(function (t) { return t.name === want; })) {
-        state.draft.themeName = want;
+        pickerSpec("theme").set(want);
       }
     }
     if (params.get("roulette")) {
@@ -6874,7 +6740,7 @@
       state.holdGrid = true;
     }
 
-    showManagerBetaBadge();
+
   }
 
   function readHash() {
@@ -6898,7 +6764,7 @@
       renderAll();
       return;
     }
-    var isDirtyStyle = prevScreen === "style" && !eq(state.draft, state.committed);
+    var isDirtyStyle = !sandbox && prevScreen === "style" && !eq(state.draft, state.committed);
     var leavingDirtyStyle = isDirtyStyle && target.screen !== "style";
     if (leavingDirtyStyle) {
       // Browser back (or hash pop) from dirty style: bounce to keep URL + screen on style,
@@ -7160,7 +7026,7 @@
         state.draft = clone(fromSheet);
         applyQueryParams();
       }
-      persistCatalogChoice(state.draft.dataSource);
+
     }
     state.sheetSource = "sheet";
     try {
@@ -7237,7 +7103,7 @@
 
   function loadSheet(opts) {
     opts = opts || {};
-    if (!opts.sourceId) opts.sourceId = editorSourceId();
+
     var loader = window.TOKI_MANAGER_SHEET;
     if (!loader || !loader.load) {
       state.sheetSource = "local";
@@ -7325,7 +7191,13 @@
       return;
     }
     var act = t.getAttribute("data-act");
-    if (act === "go") {
+    if (act === "sandbox") {
+      location.assign("manager.html?sandbox=1#/menu/style");
+    } else if (nativeSandbox && act === "back") {
+      return;
+    } else if (sandbox && act === "back") {
+      location.replace("manager.html#/menu");
+    } else if (act === "go") {
       go(t.getAttribute("data-to"), t.getAttribute("data-board"));
     } else if (act === "back") {
       back();
@@ -7458,7 +7330,7 @@
     } else if (act === "copy-hex") {
       copyHex(t.getAttribute("data-hex"));
     } else if (act === "reload-sheet") {
-      loadSheet({ force: true, sourceId: editorSourceId() });
+      loadSheet({ force: true });
     }
   }
 
@@ -7660,7 +7532,7 @@
     writeHash(false);
     applyTheme();
     applyLastPaintOverlay(); // overlay last real paint immediately (CSS default is always Toki); do not write here
-    showManagerBetaBadge();
+
     watchFonts();
     fitDevice();
     renderAll();

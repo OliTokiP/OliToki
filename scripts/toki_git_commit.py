@@ -107,7 +107,7 @@ def dialog(message: str, title: str = "Toki Git Commit", ui: bool = True, fatal:
         pass
 
 
-def prompt_commit_options(default: str, ui: bool):
+def prompt_commit_options(default: str, ui: bool, preview: str = ""):
     """Single dialog for commit message + choice of full GSheet backup.
 
     Returns (message: str | None, include_sheet: bool)
@@ -122,7 +122,7 @@ def prompt_commit_options(default: str, ui: bool):
 
         script = f'''
 try
-  set r to display dialog "Commit message:" default answer "{esc(default)}" buttons {{"Cancel", "Commit (fast)", "Commit + full GSheet backup"}} default button "Commit (fast)" with title "Toki Git Commit"
+  set r to display dialog "{esc(preview)}\n\nCommit message:" default answer "{esc(default)}" buttons {{"Cancel", "Commit (fast)", "Commit + full GSheet backup"}} default button "Commit (fast)" with title "Toki Git Commit"
   set btn to button returned of r
   set txt to text returned of r
   if btn is "Cancel" then
@@ -156,7 +156,7 @@ end try
                 msg = result.strip()
             return (msg if msg else None), False
     except Exception:
-        return default, False
+        return None, False
 
 
 # ── Git helpers ─────────────────────────────────────────────────────────────
@@ -188,7 +188,7 @@ def ensure_git_identity() -> None:
 
 
 def parse_github_owner_repo(url: str) -> tuple[str, str] | None:
-    m = re.search(r"github\.com[:/]([^/]+)/([^/.]+)", url or "")
+    m = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/.]+)(?:\.git)?/?", url or "", re.I)
     if not m:
         return None
     return m.group(1), m.group(2)
@@ -300,45 +300,56 @@ def write_build_info() -> Path | None:
         return None
 
 
-def git_commit(message: str, full: bool = False) -> bool:
-    """Stage + commit.
+def _git_paths(*args):
+    return [p for p in run_git([*args, "-z"]).stdout.split("\0") if p]
 
-    Default (full=False): selective add for normal code files + git add -u.
-    This avoids pushing the whole database/images every time.
 
-    full=True: full git add -A (use --all or when you mean to include big assets).
-    """
-    if full:
-        run_git(["add", "-A"], check=False)
-    else:
-        run_git([
-            "add",
-            "js/", "css/",
-            "index.html", "index2.html", "index3.html", "index4.html",
-            "preview-all.html", "glossary.html", "manager.html",
-            "new-bug.html",
-            "tickets.html",
-            "deploy.html",
-            "suite.html",
-            "uploader.html",
-            "push.html",
-            ".github/",
-            "docs/", "scripts/", "deprecated/",
-            "AGENTS.md", "Agents.md",
-            "*.command", "Start Toki Menu.command",
-            "Open Toki Menus.app/", "Toki Git Commit.app/",
-            # Display-size rasters (untracked *-sm.webp are skipped by `git add -u`)
-            ":(glob)food-pics/**/*-sm.webp",
-            ":(glob)assets/**/*-sm.webp",
-            ":(glob)assets/*.svg",
-            ":(glob)assets/halloween/*",
-            ":(glob)assets/christmas/*",
-            ":(glob)assets/fonts/*",
-            ":(glob)assets/closed/*",
-            ":(glob)assets/stickers/*",
-        ], check=False)
-        run_git(["add", "-u"], check=False)
+def _private_path(path):
+    p = Path(path.lower())
+    return ("secrets" in p.parts or p.name.startswith(".env") or
+            p.suffix in {".pem", ".p12", ".p8", ".key", ".pfx"} or
+            p.name in {"credentials.json", "google-service-account.json", "id_rsa", "id_ed25519"})
 
+
+def _normal_source(path):
+    p = Path(path)
+    if p.parts[0] in {"mac", "scripts", "docs", "js", "css", ".github", "deprecated",
+                      "Open Toki Menus.app", "Toki Git Commit.app"}:
+        return True
+    if len(p.parts) == 1:
+        return p.suffix.lower() in {".html", ".command", ".md", ".sh"} or p.name == ".gitignore"
+    return (path == "assets/dash-icon.png" or
+            (p.parts[0] in {"assets", "food-pics"} and path.endswith("-sm.webp")) or
+            (p.parts[0] == "assets" and (p.suffix == ".svg" or
+             p.parts[1] in {"halloween", "christmas", "fonts", "closed", "stickers"})))
+
+
+def stage_plan(full=False):
+    tracked = set(_git_paths("diff", "--name-only", "--no-renames", "HEAD"))
+    staged = set(_git_paths("diff", "--cached", "--name-only", "--no-renames"))
+    new = set(_git_paths("ls-files", "--others", "--exclude-standard"))
+    blocked = sorted(p for p in tracked | staged if _private_path(p))
+    if blocked:
+        raise RuntimeError("Refusing to commit private files: " + ", ".join(blocked))
+    add = {p for p in new if not _private_path(p) and (full or _normal_source(p))}
+    return sorted(tracked | staged | add), sorted(new - add)
+
+
+def git_commit(message: str, full: bool = False, reviewed=None) -> bool:
+    paths, _ = stage_plan(full)
+    if reviewed is not None and reviewed != paths:
+        raise RuntimeError("The file list changed. Review the commit again.")
+    if paths:
+        # Stage tracked edits and deletions plus selected new source files.
+        # Explicit literal paths prevent Git globs from pulling in other files.
+        run_git(["--literal-pathspecs", "add", "-u"])
+        new = set(_git_paths("ls-files", "--others", "--exclude-standard"))
+        selected = [p for p in paths if p in new]
+        for i in range(0, len(selected), 200):
+            run_git(["--literal-pathspecs", "add", "--", *selected[i:i+200]])
+        actual = set(_git_paths("diff", "--cached", "--name-only", "--no-renames"))
+        if actual - set(paths) or any(_private_path(p) for p in actual):
+            raise RuntimeError("Unexpected staged files. Review the commit again.")
     # Nothing staged → do not run `git commit` (it errors if only untracked leftovers).
     r = run_git(["diff", "--cached", "--quiet"], check=False)
     if r.returncode == 0:
@@ -366,17 +377,21 @@ def git_push() -> str:
         )
     assert_olitoki_origin(remote)
     branch = git_branch()
-    # Ensure upstream if missing
-    up = run_git(["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"], check=False)
-    if up.returncode != 0:
-        r = run_git(["push", "-u", "origin", branch], check=False)
-    else:
-        r = run_git(["push"], check=False)
-    if r.returncode != 0:
-        err = (r.stderr or r.stdout or "push failed").strip()
-        raise RuntimeError(f"git push failed:\n{err}")
-    out = (r.stdout or "").strip() + "\n" + (r.stderr or "").strip()
-    return out.strip() or f"Pushed {branch} → origin"
+    if branch in ("", "HEAD", "testing", "restaurant"):
+        raise RuntimeError("Choose a work branch. Testing and restaurant publish through Deployer.")
+    urls = run_git(["remote", "get-url", "--push", "--all", "origin"]).stdout.splitlines()
+    if len(urls) != 1:
+        raise RuntimeError("Expected one GitHub push destination.")
+    assert_olitoki_origin(urls[0])
+    sha = git_head_full()
+    ref = "refs/heads/" + branch
+    r = run_git(["push", "origin", sha + ":" + ref], check=False)
+    if r.returncode:
+        raise RuntimeError("Git push failed: " + (r.stderr or r.stdout).strip())
+    result = run_git(["ls-remote", "--exit-code", urls[0], ref], check=False)
+    if result.returncode or result.stdout.split() != [sha, ref]:
+        raise RuntimeError("Push sent but remote version could not be verified. Check GitHub before retrying.")
+    return f"Verified origin/{branch} at {sha[:12]}"
 
 
 def github_commit_url(full_sha: str) -> str:
@@ -591,10 +606,14 @@ def main() -> int:
     ui = _use_ui(args)
 
     os.chdir(ROOT)
-    if not (ROOT / ".git").is_dir():
+    if not (ROOT / ".git").exists():
         dialog("Not a git repository:\n" + str(ROOT), ui=ui, fatal=True)
         return 1
 
+    branch = git_branch()
+    if branch in ("HEAD", "restaurant", "testing", ""):
+        dialog("Select a work branch before committing. Use Deployer for the TVs.", ui=ui, fatal=True)
+        return 1
     ensure_git_identity()
     origin = git_remote_url()
     if origin:
@@ -606,7 +625,7 @@ def main() -> int:
 
     notify("Toki Git Commit", "Starting…", ui)
     errors: list[str] = []
-    notes: list[str] = []
+    notes = [f"Branch: {branch}. Deployer defaults to main."]
 
     # ── Sheet snapshot decision (default off, checkbox in UI) ───────────────
     sheet_future = None
@@ -638,12 +657,26 @@ def main() -> int:
             default_msg = args.message.strip() or (
                 "checkpoint " + datetime.now().strftime("%Y-%m-%d %H:%M")
             )
+            try:
+                reviewed, skipped = stage_plan(args.all)
+            except Exception as exc:
+                dialog(str(exc), ui=ui, fatal=True)
+                return 1
+            preview = notes[0] + "\n" + str(len(reviewed)) + " files to commit:\n" + "\n".join(reviewed[:15])
+            if len(reviewed) > 15:
+                preview += f"\n… and {len(reviewed)-15} more"
+            if skipped:
+                warning = "Excluded: " + ", ".join(skipped[:10])
+                notes.append(warning)
+                preview += "\n" + warning
+            if not ui:
+                print(preview)
             cli_msg = args.message.strip()
             if cli_msg:
                 msg = cli_msg
                 do_sheet = args.sheet and not args.no_sheet
             else:
-                msg, do_sheet = prompt_commit_options(default_msg, ui)
+                msg, do_sheet = prompt_commit_options(default_msg, ui, preview)
 
             if msg is None:
                 dialog("Cancelled — nothing committed or pushed.", ui=ui)
@@ -657,62 +690,17 @@ def main() -> int:
                     sheet_future = executor.submit(pull_func)
 
             try:
-                committed = git_commit(msg, full=args.all)
+                committed = git_commit(msg, full=args.all, reviewed=reviewed)
                 if committed:
                     notes.append(f"Committed: {msg}")
-                    # Stamp build-info and amend into the same commit so HEAD
-                    # subject stays the real message (not "chore: update build-info").
-                    bi = write_build_info()
-                    if bi and bi.is_file():
-                        rel = str(bi.relative_to(ROOT))
-                        run_git(
-                            ["add", rel, "js/live-stamp.js"],
-                            check=False,
-                        )
-                        if git_is_dirty():
-                            try:
-                                run_git(
-                                    [
-                                        "commit",
-                                        "--amend",
-                                        "--no-edit",
-                                        "--no-verify",
-                                    ],
-                                    check=False,
-                                )
-                                # Refresh hash after amend (subject unchanged)
-                                bi2 = write_build_info()
-                                if bi2 and git_is_dirty():
-                                    run_git(["add", rel], check=False)
-                                    run_git(
-                                        [
-                                            "commit",
-                                            "--amend",
-                                            "--no-edit",
-                                            "--no-verify",
-                                        ],
-                                        check=False,
-                                    )
-                                notes.append("Updated js/build-info.js (amended)")
-                            except Exception:
-                                # Fallback: tiny follow-up commit (subject still skipped in stamp)
-                                try:
-                                    run_git(
-                                        [
-                                            "commit",
-                                            "-m",
-                                            "chore: update build-info.js",
-                                        ],
-                                        check=False,
-                                    )
-                                    write_build_info()
-                                    notes.append(
-                                        "Updated js/build-info.js (separate commit)"
-                                    )
-                                except Exception:
-                                    notes.append(
-                                        "build-info written (commit separately)"
-                                    )
+                    # Keep the stamped application commit reachable. Amending
+                    # it would immediately invalidate the embedded hash.
+                    if not write_build_info():
+                        raise RuntimeError("Build stamp failed. Push skipped.")
+                    run_git(["add", "--", "js/build-info.js", "js/live-stamp.js"])
+                    run_git(["commit", "-m", "chore: update build-info.js", "--only",
+                             "--", "js/build-info.js", "js/live-stamp.js"])
+                    notes.append("Updated build stamp.")
                 else:
                     leftover = run_git(["status", "--porcelain"], check=False)
                     extra = (leftover.stdout or "").strip()
@@ -727,10 +715,8 @@ def main() -> int:
                 errors.append(str(e))
         elif args.no_commit:
             notes.append("Skipped commit (--no-commit).")
-            write_build_info()
         else:
             notes.append("Working tree clean — no new commit.")
-            write_build_info()
 
         full_sha = git_head_full()
         short_sha = full_sha[:12]
@@ -777,7 +763,9 @@ def main() -> int:
                 notes.append("Sheet snapshot requested but did not run.")
 
         # ── Push ────────────────────────────────────────────────────────────
-        if not args.no_push:
+        if errors:
+            notes.append("Push skipped because a previous step failed.")
+        elif not args.no_push:
             try:
                 push_out = git_push()
                 last = (push_out.splitlines()[-1] if push_out else "Push OK").strip()
@@ -794,7 +782,7 @@ def main() -> int:
         executor.shutdown(wait=False, cancel_futures=True)
 
     # ── Summary ─────────────────────────────────────────────────────────────
-    url = github_commit_url(git_head_full()) if (ROOT / ".git").is_dir() else ""
+    url = github_commit_url(git_head_full()) if (ROOT / ".git").exists() else ""
     summary_lines = notes + ([] if not errors else ["", "ERRORS:"] + errors)
     if url:
         summary_lines.append(f"GitHub: {url}")

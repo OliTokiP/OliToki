@@ -1647,6 +1647,11 @@
         items.push({
           name: name,
           row: r + 1,
+          snapshot: JSON.stringify([ih, rows[r]].map(function (values) {
+            var cells = values.map(function (v) { return String(v).trim(); });
+            while (cells.length && !cells[cells.length - 1]) cells.pop();
+            return cells;
+          })),
           price1: price1Col >= 0 ? cell(rows[r], price1Col) : "",
           price2: price2Col >= 0 ? cell(rows[r], price2Col) : "",
           price3: price3Col >= 0 ? cell(rows[r], price3Col) : "",
@@ -1820,7 +1825,9 @@
     }
   }
 
+  const readOnlyPreview = new URLSearchParams(global.location.search).get("sandbox") === "1";
   async function saveFallback(entry) {
+    if (readOnlyPreview) return false;
     try {
       var res = await fetchWithTimeout(
         apiUrl("/api/manager/fallback"),
@@ -1841,7 +1848,13 @@
   }
 
   async function postManager(path, payload, timeoutMs) {
+    if (readOnlyPreview) return {ok:false,error:"Sandbox is read only"};
     await detectProxy();
+    // A legacy endpoint could accept stale rows. Never replay an uncertain
+    // inventory write against a second server.
+    var inventory = /\/manager\/(item|media)$/.test(path) ||
+      (/\/manager\/board$/.test(path) && Array.isArray(payload.items));
+    if (inventory) path += "/checked";
     var via = apiUrl(path);
     var urls = [];
     // Pages has no /api proxy. A relative POST would send the plate photo
@@ -1868,6 +1881,7 @@
         if (urls.indexOf(rurl) < 0) urls.push(rurl);
       }
     }
+    if (inventory) urls = urls.slice(0, 1);
     var last = { ok: false, error: "Write failed" };
     var i;
     for (i = 0; i < urls.length; i++) {
@@ -1888,6 +1902,9 @@
           j = {};
         }
         if (res.ok && j.ok) return j;
+        if (inventory && res.status === 404) {
+          return {ok:false, error:"Inventory save unavailable. Restart the updated server and reload."};
+        }
         last = {
           ok: false,
           error: (j && j.error) || ("HTTP " + res.status),
@@ -1895,6 +1912,9 @@
       } catch (err) {
         last = { ok: false, error: String((err && err.message) || err) };
       }
+    }
+    if (inventory && !/reload|host|inventory|reorder/i.test(last.error)) {
+      last.error = "Inventory save unconfirmed. Reload before retrying. " + last.error;
     }
     return last;
   }

@@ -1,3 +1,2 @@
 #!/bin/bash
-cd "$(dirname "$0")"
-open "Suite.app"
+exec "$(dirname "$0")/Start Toki-Dash.command"

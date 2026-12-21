@@ -509,6 +509,39 @@ def _cell(row: list, idx: int) -> str:
     return str(v).strip()
 
 
+def _inventory_snapshot(headers, row):
+    # Same two arrays as manager-sheet.js. CSV may pad trailing empty columns.
+    def cells(values):
+        result = [_cell(values, i) for i in range(len(values))]
+        while result and not result[-1]:
+            result.pop()
+        return result
+    return [cells(headers), cells(row)]
+
+
+def _check_inventory_snapshot(expected, headers, row):
+    try:
+        saved = json.loads(expected)
+    except (TypeError, ValueError):
+        saved = None
+    if not row or not _cell(row, 0) or saved != _inventory_snapshot(headers, row):
+        raise ValueError("Inventory changed or moved. Reload the menu before saving.")
+
+
+# Serialize inventory writers on this server, including uploads and reorders.
+_inventory_lock = threading.RLock()
+
+
+def _inventory_writer(fn):
+    from functools import wraps
+
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _inventory_lock:
+            return fn(*args, **kwargs)
+    return locked
+
+
 def _item_price_cell(raw) -> str:
     """Keep volume-bundle tokens as text so Sheets does not parse 1/$2.00."""
     s = str(raw or "").strip()
@@ -3083,6 +3116,7 @@ class SheetsBackend:
         ]
         return padded, data_start, item_rows, len(data)
 
+    @_inventory_writer
     def write_board(self, body: dict, sheet_id: str | None = None) -> dict:
         """Write Board 1–3 Settings cells and/or inventory row order."""
         sid, source_name = self.resolve_catalog_sheet_id(sheet_id)
@@ -3099,7 +3133,7 @@ class SheetsBackend:
                 .values()
                 .get(
                     spreadsheetId=sid,
-                    range=safe_title + ("!A1:Z80" if want_inv else "!A1:Z12"),
+                    range=safe_title + ("!A1:Z200" if want_inv else "!A1:Z12"),
                     majorDimension="ROWS",
                     valueRenderOption="FORMATTED_VALUE",
                 )
@@ -3147,6 +3181,27 @@ class SheetsBackend:
         item_rows = None
         wrote_inv = False
         if want_inv:
+            _, _, headers, current = self._inventory_data(rows)
+            expected = body.get("expectedInventory")
+            if not isinstance(expected, list) or len(expected) != len(current):
+                raise ValueError("Inventory changed. Reload before reordering.")
+            for prior, (idx, original) in zip(expected, current):
+                if not isinstance(prior, dict) or prior.get("row") != idx + 1:
+                    raise ValueError("Inventory moved. Reload before reordering.")
+                _check_inventory_snapshot(prior.get("snapshot"), headers, original)
+            # Reordering copies whole rows. Refuse to flatten formulas or
+            # compact gaps that could leave duplicate items below the block.
+            if current:
+                first = current[0][0]
+                if first != self._inventory_layout(rows)[1] or current[-1][0] != first + len(current) - 1:
+                    raise ValueError("Remove empty inventory rows before reordering.")
+                with self._api_lock:
+                    raw = self.sheets.spreadsheets().values().get(
+                        spreadsheetId=sid, range=f"{safe_title}!A{first+1}:Z{first+len(current)}",
+                        valueRenderOption="FORMULA",
+                    ).execute().get("values", [])
+                if any(str(v).startswith("=") for r in raw for v in r):
+                    raise ValueError("Reorder rows with formulas directly in Google Sheets.")
             padded, data_start, item_rows, old_count = self._reorder_inventory(
                 rows, items, prune_inv
             )
@@ -3190,6 +3245,17 @@ class SheetsBackend:
                 .execute()
             )
         _flush_data_caches()
+        if item_rows:
+            with self._api_lock:
+                saved_rows = self.sheets.spreadsheets().values().get(
+                    spreadsheetId=sid, range=safe_title + "!A1:Z200",
+                    valueRenderOption="FORMATTED_VALUE",
+                ).execute().get("values", [])
+            for record in item_rows:
+                idx = record["row"] - 1
+                if idx >= len(saved_rows) or _cell(saved_rows[idx], 0) != record["name"]:
+                    raise ValueError("Could not verify inventory order. Reload the menu.")
+                record["snapshot"] = json.dumps(_inventory_snapshot(headers, saved_rows[idx]))
         ranges = [
             (u.get("updatedRange") or "")
             for u in (updated.get("responses") or [])
@@ -3376,6 +3442,7 @@ class SheetsBackend:
         m = re.search(r"(\d+)", str(a1 or ""))
         return int(m.group(1)) if m else 0
 
+    @_inventory_writer
     def write_item(self, body: dict, sheet_id: str | None = None) -> dict:
         """Append or update one Inventory row on a board or footer-box tab."""
         menu_id = str(body.get("menu") or body.get("menuId") or "").strip().lower()
@@ -3416,17 +3483,12 @@ class SheetsBackend:
         target_row = None
         raw_row = body.get("row") if "row" in body else body.get("rowIndex")
         if raw_row not in (None, ""):
-            try:
-                n = int(raw_row)
-                if n >= data_start + 1:
-                    target_row = n
-            except (TypeError, ValueError):
-                target_row = None
-        if target_row:
-            existing = list(rows[target_row - 1] or []) if target_row - 1 < len(rows) else []
-            while len(existing) < width:
-                existing.append("")
-            row = existing
+            if not str(raw_row).isdigit() or not data_start < int(raw_row) <= len(rows):
+                raise ValueError("Invalid inventory row. Reload before saving.")
+            target_row = int(raw_row)
+            existing = list(rows[target_row - 1] or [])
+            _check_inventory_snapshot(body.get("snapshot"), headers, existing)
+            row = existing + [""] * max(0, width - len(existing))
         else:
             row = [""] * width
 
@@ -3594,21 +3656,44 @@ class SheetsBackend:
             if img_idx is not None and img_idx < len(row):
                 image_cell = str(row[img_idx] or "").strip()
         if target_row:
-            end_col = self._col_letters(max(len(row) - 1, 0))
-            wrote_range = f"{safe_title}!A{target_row}:{end_col}{target_row}"
-            with self._api_lock:
-                updated = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .update(
-                        spreadsheetId=sid,
-                        range=f"{safe_title}!A{target_row}",
-                        valueInputOption="USER_ENTERED",
-                        body={"values": [row]},
-                    )
-                    .execute()
-                )
-            wrote_range = str(updated.get("updatedRange") or wrote_range)
+            # Only update changed cells. Never round-trip formatted values
+            # for untouched formulas, prices, photos or custom columns.
+            changes = []
+            inputs = {
+                "price1": ("price1", "price"), "price": ("price1", "price"),
+                "itemprice": ("price1", "price"), "price2": ("price2",), "price3": ("price3",),
+                "new": ("isNew", "new"), "include": ("include",), "description": ("description",),
+                "subtitle": ("subtitle",), "itemsubtitle": ("subtitle",),
+            }
+            for col, value in enumerate(row):
+                before = _cell(existing, col)
+                field = self._header_fold(_cell(headers, col))
+                if field in inputs and not any(key in body for key in inputs[field]):
+                    continue
+                if field in ("new", "include"):
+                    before = _item_bool01(before, "1" if field == "include" else "0")
+                elif field in ("price", "price1", "price2", "price3", "itemprice"):
+                    before = _item_price_cell(before)
+                if value != before and value != _cell(existing, col):
+                    changes.append({"range": f"{safe_title}!{self._col_letters(col)}{target_row}",
+                                    "values": [[value]]})
+            wrote_range = ", ".join(change["range"] for change in changes)
+            if changes:
+                with self._api_lock:
+                    api = self.sheets.spreadsheets().values()
+                    if raw_image or raw_source:
+                        # Upload may take seconds. Recheck after it finishes.
+                        latest = api.get(spreadsheetId=sid, range=safe_title + "!A1:Z200",
+                                         valueRenderOption="FORMATTED_VALUE").execute().get("values", [])
+                        _, _, latest_headers = self._inventory_layout(latest)
+                        _check_inventory_snapshot(body.get("snapshot"), latest_headers,
+                                                  latest[target_row - 1] if len(latest) >= target_row else [])
+                    updated = api.batchUpdate(spreadsheetId=sid, body={
+                        "valueInputOption": "USER_ENTERED", "data": changes,
+                    }).execute()
+                    _flush_data_caches()
+                    if updated.get("totalUpdatedCells") != len(changes):
+                        raise ValueError("Could not verify this save. Reload before retrying.")
             excel_row = target_row
             action = "update"
         else:
@@ -3631,6 +3716,13 @@ class SheetsBackend:
             excel_row = self._a1_first_row(wrote_range) or (data_start + 1)
             action = "append"
         _flush_data_caches()
+        with self._api_lock:
+            saved = self.sheets.spreadsheets().values().get(
+                spreadsheetId=sid, range=f"{safe_title}!A{excel_row}:Z{excel_row}",
+                valueRenderOption="FORMATTED_VALUE",
+            ).execute().get("values") or [[]]
+        if _cell(saved[0], 0) != name:
+            raise ValueError("Could not verify saved item. Reload before retrying.")
         _log(
             f"item write {source_name or sid} menu={menu_id} gid={gid} "
             f"item={name!r} {action} row={excel_row} range={wrote_range} "
@@ -3645,6 +3737,7 @@ class SheetsBackend:
             "tab": title,
             "item": name,
             "row": excel_row,
+            "snapshot": json.dumps(_inventory_snapshot(headers, saved[0])),
             "action": action,
             "range": wrote_range,
             "sheetId": sid,
@@ -3655,6 +3748,7 @@ class SheetsBackend:
             "folder": spec["folder"],
         }
 
+    @_inventory_writer
     def write_media(self, body: dict, sheet_id: str | None = None) -> dict:
         """Upload a flattened plate and write only the Image cell when row is known."""
         menu_id = str(body.get("menu") or body.get("menuId") or "").strip().lower()
@@ -3717,7 +3811,7 @@ class SheetsBackend:
                     .values()
                     .get(
                         spreadsheetId=sid,
-                        range=safe_title + "!A1:Z40",
+                        range=safe_title + "!A1:Z200",
                         majorDimension="ROWS",
                         valueRenderOption="FORMATTED_VALUE",
                     )
@@ -3727,12 +3821,16 @@ class SheetsBackend:
             _header_idx, data_start, headers = self._inventory_layout(rows)
             if target_row < data_start + 1:
                 raise ValueError("row is not in Inventory")
+            original = rows[target_row - 1] if target_row <= len(rows) else []
+            _check_inventory_snapshot(body.get("snapshot"), headers, original)
             cols: dict[str, int] = {}
             for c, h in enumerate(headers):
                 fold = self._header_fold(str(h or ""))
                 if fold:
                     cols[fold] = c
-            img_col = cols.get("image", 7)
+            if "image" not in cols:
+                raise ValueError("Missing Image column")
+            img_col = cols["image"]
             a1 = f"{safe_title}!{self._col_letters(img_col)}{target_row}"
             with self._api_lock:
                 updated = (
@@ -3747,6 +3845,9 @@ class SheetsBackend:
                     .execute()
                 )
             wrote_range = str(updated.get("updatedRange") or a1)
+            while len(original) <= img_col:
+                original.append("")
+            original[img_col] = image_cell
             excel_row = target_row
             _flush_data_caches()
         _log(
@@ -3758,6 +3859,7 @@ class SheetsBackend:
             "menu": menu_id,
             "item": name,
             "row": excel_row,
+            "snapshot": json.dumps(_inventory_snapshot(headers, original)) if excel_row else None,
             "range": wrote_range,
             "sheetId": sid,
             "sourceName": source_name,
@@ -3992,6 +4094,14 @@ def make_handler(
 
         def do_POST(self):
             parsed = urlparse(self.path)
+            if parsed.path == "/api/dash/import" and "dash" in api:
+                if self.headers.get("Sec-Fetch-Site") != "same-origin" and self.headers.get("Origin") != "http://" + self.headers.get("Host", ""):
+                    return self._json(403, {})
+                body, error = self._read_json_body()
+                try:
+                    return self._json(200, api["dash"].preview(self._backend(), body))
+                except Exception:
+                    return self._json(400, {"error": "Check CSV headers and board connection"})
             if parsed.path == "/api/sys/restart":
                 # Suite Health. Laptop only — never bounce Cloud Run.
                 if api_only or _hosted():
@@ -4064,7 +4174,7 @@ def make_handler(
                     traceback.print_exc()
                     self._json(500, {"error": str(e)})
                 return
-            if parsed.path == "/api/manager/board":
+            if parsed.path in ("/api/manager/board", "/api/manager/board/checked"):
                 backend = self._backend()
                 if not backend:
                     self._json(
@@ -4092,7 +4202,7 @@ def make_handler(
                     traceback.print_exc()
                     self._json(500, {"error": str(e)})
                 return
-            if parsed.path == "/api/manager/media":
+            if parsed.path in ("/api/manager/media", "/api/manager/media/checked"):
                 backend = self._backend()
                 if not backend:
                     self._json(
@@ -4120,7 +4230,7 @@ def make_handler(
                     traceback.print_exc()
                     self._json(500, {"error": str(e)})
                 return
-            if parsed.path == "/api/manager/item":
+            if parsed.path in ("/api/manager/item", "/api/manager/item/checked"):
                 backend = self._backend()
                 if not backend:
                     self._json(
@@ -4254,6 +4364,17 @@ def make_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             backend = self._backend()
+
+            if path in ("/api/dash/menu", "/api/dash/tickets") and "dash" in api:
+                if path.endswith("/tickets") and self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self._json(403, {})
+                if self.headers.get("X-Toki-Dash") != "1" or self.headers.get("Origin", "http://" + self.headers["Host"]) != "http://" + self.headers["Host"]:
+                    return self._json(403, {})
+                try:
+                    result = api["watch"].status if path.endswith("/menu") else api["dash"].tickets()
+                    return self._json(200, result)
+                except Exception:
+                    return self._json(503, {"error": "Listener unavailable"})
 
             if path in ("/portal", "/portal/", "/local", "/local/"):
                 self.send_response(302)
@@ -4718,6 +4839,9 @@ def main():
     def _resolve_key(key_path: Path) -> Path:
         if key_path.is_file():
             return key_path
+        live_key = ROOT.parent / "TokiMenuLive" / "secrets" / "google-service-account.json"
+        if key_path == DEFAULT_KEY and not _hosted() and args.bind == "127.0.0.1" and live_key.is_file():
+            return live_key
         sibling = (
             Path.home()
             / "Library/CloudStorage/Dropbox/2026/8/TokiMenu/secrets"
@@ -4808,6 +4932,11 @@ def main():
         (args.bind, args.port),
         make_handler(api, ROOT, bind=args.bind, api_only=bool(args.api_only)),
     )
+    if not _hosted() and not args.api_only and not args.no_api:
+        import toki_dash
+        api["dash"] = toki_dash
+        api["watch"] = toki_dash.Watch()
+        api["watch"].start(api, _mac_notify, args.port)
     set_terminal_title(window_title(args.port, args.bind))
     _log(f"serving {ROOT} on http://{args.bind}:{args.port}/")
     _log(f"window: {window_title(args.port, args.bind)}")

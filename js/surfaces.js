@@ -19,10 +19,11 @@ window.tokiSuiteNavHtml = function (currentName) {
   var href;
   var bit;
   currentName = currentName || "";
+  if (currentName === "Suite") currentName = "Toki-Dash";
   if (currentName === "Listener") currentName = "Tickets";
   for (i = 0; i < nav.length; i++) {
     item = nav[i] || {};
-    label = item.name || "";
+    label = item.name === "Suite" ? "Toki-Dash" : item.name || "";
     href = item.page || "";
     if (label === "Tickets") {
       href = tokiListenerHomeUrl();

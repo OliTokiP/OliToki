@@ -1,0 +1,161 @@
+--- listener.py
++++ listener.py
+@@ -5967,6 +5967,65 @@
+ _BACKGROUND_SETTING = HERE / "codex-background.json"
+ 
+ 
++# One cooldown across Codex tickets. Preserve queue membership in Markdown.
++_CREDIT_PAUSE = HERE / "codex-credit-pause"
++_CREDIT_DELAY = 900
++
++
++def credit_retry_at():
++    try:
++        return _CREDIT_PAUSE.stat().st_mtime + _CREDIT_DELAY
++    except FileNotFoundError:
++        return None
++
++
++def codex_limit(text):
++    flat = " ".join(text.lower().replace("’", "'").split())
++    return bool(re.search(
++        r"usage_limit_reached|insufficient_quota|(?:hit|reached|exceeded) (?:your |the )?(?:chatgpt )?usage limit"
++        r"|usage limit (?:reached|exceeded)|out of credits|insufficient credits|exceeded your current quota",
++        flat))
++
++
++def hold_codex(ticket, screen):
++    stem = ticket["path"].stem
++    folder = ticket_dir(stem)
++    waiting = folder / "credit-wait"
++    background = background_run(stem)
++    code = background_status(stem)
++    if background:
++        if not code or not (folder / "credit-error").is_file():
++            return False
++        limited = (folder / "credit-error").stat().st_size > 0
++    else:
++        limited = codex_limit("\n".join(screen.splitlines()[-14:]))
++        if not limited and not waiting.exists():
++            return False
++    want = read_ticket_want(stem)
++    if background and not limited:
++        return False
++    if want and pass_has_work(read_text_retry(ticket["path"]), want):
++        waiting.unlink(missing_ok=True)
++        return False
++    if not waiting.exists():
++        if not limited:
++            return False
++        first = credit_retry_at() is None
++        _CREDIT_PAUSE.touch()
++        waiting.touch()
++        if first:
++            notify("Suite", stem, open_url=ticket_page_url(stem), stem=stem,
++                   tag="suite.codex.limit", subtitle="ChatGPT usage limit · Tickets paused")
++    if background or code is not None or not ticket_session_live(stem):
++        set_ticket_stage(ticket["path"], STAGE_QUEUE)
++    elif limited and (credit_retry_at() or 0) <= time.time():
++        continue_ticket_session(ticket, parse_listener_doc(LISTENER_DOC.read_text()), from_stall=True)
++    elif screen and not limited:
++        waiting.unlink(missing_ok=True)
++        return False
++    return True
++
++
+ def background_enabled():
+     try:
+         return json.loads(_BACKGROUND_SETTING.read_text()).get("enabled") is True
+@@ -6013,6 +6072,10 @@
+         stop_background_ticket(ticket, "The background session ended without an exit status.")
+         return True
+     if code:
++        signal = ticket_dir(stem) / "credit-error"
++        want = read_ticket_want(stem)
++        if signal.exists() and signal.stat().st_size and want and pass_has_work(read_text_retry(ticket["path"]), want):
++            return False
+         reason = {125: "The background terminal could not start.", 127: "Check that tmux and Codex are installed."}.get(
+             code, f"Codex exited with code {code}. Check any partial edits before retrying.")
+         stop_background_ticket(ticket, reason)
+@@ -9647,6 +9710,14 @@
+             continue
+         stem = t["path"].stem
+         stage = t.get("stage") or ""
++        terminal = terminal_state(stem) if stage == STAGE_PROGRESS else {}
++        if stage == STAGE_PROGRESS and is_codex_session(stem):
++            try:
++                if hold_codex(t, terminal.get("screen", "")):
++                    continue
++            except OSError as e:
++                log(f"Codex cooldown unavailable for {stem}: {e}")
++                continue
+         if stage == STAGE_PROGRESS and background_run(stem):
+             try:
+                 if handle_background_run(t):
+@@ -9655,7 +9726,7 @@
+                 log(f"Background status unavailable for {stem}: {e}")
+                 continue
+         if stage == STAGE_PROGRESS or stem in _PROMPT_ALERTS:
+-            check_terminal_alert(stem, terminal_state(stem))
++            check_terminal_alert(stem, terminal if stage == STAGE_PROGRESS else terminal_state(stem))
+         if stage == STAGE_QUEUE:
+             log(f"gate go ticket {stem}")
+             try:
+@@ -9668,6 +9739,11 @@
+                 text = t.get("text") or ""
+                 pass_n = latest_completed_pass(text)
+                 if harvest_ticket_if_done(t):
++                    probe = ticket_dir(stem) / "credit-probe"
++                    if probe.exists():
++                        if probe.stat().st_mtime >= (credit_retry_at() or 0) - _CREDIT_DELAY:
++                            _CREDIT_PAUSE.unlink(missing_ok=True)
++                        probe.unlink(missing_ok=True)
+                     notify_ready_from_path(t["path"], harvested=True)
+                     lines.append(f"{stem}: ready")
+                 elif (is_codex_session(stem) and not ticket_session_live(stem)
+@@ -10893,12 +10969,18 @@
+         args.extend(["--add-dir", str(folder)])
+     cmd = shlex.join(args)
+     cmd += ' "$(cat prompt.md)"' if interactive else ' - < prompt.md'
++    if not interactive:
++        # Keep only a quota signal, never persist the prompt or tool transcript.
++        cmd += (" 2>&1 | grep -Ei '^([[:space:]]*ERROR:|.* ERROR .*codex.*:).*"
++                "(usage.limit.reached|insufficient.quota|hit your usage limit|reached your usage limit|"
++                "usage limit exceeded|out of credits|insufficient credits|exceeded your current quota)' | wc -l | grep -E '[1-9]' > credit-error")
++
+     return f"""#!/bin/bash
+ export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
+ cd {shlex.quote(str(qdir))} || exit 1
+ tty | sed 's#^/dev/##' > tty
+ {cmd}
+-rc=$?
++rc=${{PIPESTATUS[0]}}
+ echo "$rc" > grok.exit.tmp && mv grok.exit.tmp grok.exit
+ exit "$rc"
+ """
+@@ -11376,6 +11458,9 @@
+     stem = ticket["path"].stem
+     pass_n = ticket["next_pass"]
+     always = bool(cfg.get("always_allow", True))
++    retry = credit_retry_at() if model == "Codex" else None
++    if retry and retry > time.time():
++        return
+     if from_stall:
+         # want is already ahead of the file and the pane is idle or gone.
+         # queued_ticket_action calls that "progress" and returns without a
+@@ -11417,7 +11502,14 @@
+             log(f"replace idle session {stem} with a fresh launch")
+             kill_ticket_session(stem, keep_want=True)
+             wait_session_dead(stem)
+-    stamp = ticket_dir(stem) / "started"
++    folder = ticket_dir(stem)
++    for flag in ("credit-error", "credit-wait", "credit-probe"):
++        (folder / flag).unlink(missing_ok=True)
++    if retry:
++        # Admit one retry. Other tickets wait until it completes a pass.
++        _CREDIT_PAUSE.touch()
++        (folder / "credit-probe").touch()
++    stamp = folder / "started"
+     stamp.write_text(str(time.time()))
+     write_ticket_want(stem, pass_n, relaunched=from_stall)
+     launch_agent(
