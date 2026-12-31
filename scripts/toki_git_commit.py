@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_KEY = ROOT / "secrets" / "google-service-account.json"
+
 DEFAULT_SHEET_ID = "1gtTQIXzTptmDxuddR0idCuataAhH6jnoEzp8dRY9g10"
 # Commits and pushes stay on OliTokiP only — never the old absrdst identity.
 TOKI_GITHUB_OWNER = "OliTokiP"
@@ -601,7 +601,7 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="Stage everything (git add -A) — use if changing photos etc.")
     ap.add_argument("--no-ui", action="store_true", help="No macOS dialogs/notifications")
     ap.add_argument("--sheet-id", default=DEFAULT_SHEET_ID)
-    ap.add_argument("--key", type=Path, default=DEFAULT_KEY)
+    ap.add_argument("--key", type=Path, default=None)
     args = ap.parse_args()
     ui = _use_ui(args)
 
@@ -634,10 +634,12 @@ def main() -> int:
 
     # Prepare the pull function (expensive Google work only happens if we decide yes)
     def _pull():
-        xlsx = fetch_xlsx_bytes(args.sheet_id, args.key)
-        tabs = fetch_tabs_and_csvs(args.sheet_id, args.key)
+        from toki_credentials import resolve
+        key_path, _ = resolve(ROOT, args.key)
+        xlsx = fetch_xlsx_bytes(args.sheet_id, key_path)
+        tabs = fetch_tabs_and_csvs(args.sheet_id, key_path)
         try:
-            creds, *_ = _load_google(args.key)
+            creds, *_ = _load_google(key_path)
             email = creds.service_account_email
         except Exception:
             email = ""

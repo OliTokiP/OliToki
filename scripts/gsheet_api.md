@@ -1,7 +1,6 @@
 # Google Sheets API setup (TokiMenu)
 
-Use a **service account** so scripts (and Grok, with the key on your machine) can
-read/write the menu spreadsheet without you clicking “Allow” every time.
+Toki uses a **service account** to read and edit the menu spreadsheet without repeated sign-ins.
 
 Your spreadsheet ID:
 
@@ -45,18 +44,15 @@ backup tools (`Toki Git Commit.app` sheet snapshot, `pull-menu-xlsx.py`).
 6. Tab **Keys** → **Add key** → **Create new key** → **JSON** → **Create**.
 7. A `.json` file downloads. **Treat it like a password.**
 
-### Put the key here (this repo already gitignores it)
+### Local key discovery
 
-```text
-TokiMenu/secrets/google-service-account.json
-```
+The server, Sheets CLI and optional Git checkpoint backup use `scripts/toki_credentials.py` for file selection. A supplied `--key` overrides `TOKI_SA_KEY`. A missing explicit file causes an error so an override cannot silently switch accounts.
 
-Create the folder if needed:
+With neither override, the tools check `secrets/google-service-account.json` in the project. The CLI tools and loopback server then try that same relative path under sibling folders `TokiMenuLive` and `TokiMenu`, in that order. The location of the parent Dropbox directory can change. A server listening on the network requires its own project key or an explicit credential.
 
-```bash
-mkdir -p secrets
-mv ~/Downloads/your-project-*.json secrets/google-service-account.json
-```
+For a new setup, keep the key outside synced folders and set `TOKI_SA_KEY` in the launching environment. Existing installations can keep their current key. Check **Toki-Dash → Health → Google key** to see which source the running server uses.
+
+The server gives `TOKI_SA_JSON` priority over file discovery. Cloud Run continues using its existing secret and never searches neighboring Mac folders.
 
 ---
 
@@ -146,16 +142,23 @@ That process holds the key and exposes:
 
 - `GET /api/health`
 - `GET /api/sheets/csv?gid=…`
-- `GET /api/sheets/xlsx`
+- `GET /api/sheets/validations?gid=…&sheetId=…`
 - `POST /api/manager/style` `{ theme?, background?, bgColor?, patternType?, wallpaper?, scrollSpeed?, presentationSpeed?, sheetId? }` — Theme Selector (A3), exclusive BG Color / Pattern / Wallpaper (B3 / C3 / D3), BG Scroll Speed (H3), Presentation Speed (I3)
 - `POST /api/manager/theme` `{ theme, sheetId? }` — same adapter, theme-only
 
 `menu.js` auto-detects `/api/health` and uses the proxy so **General access can stay Restricted**.
 
-### Also enable Drive API (for xlsx / cell colors)
+### Workbook selection and caching
 
-1. Cloud Console → **APIs & Services** → **Library**
-2. Enable **Google Drive API** (Sheets API alone is enough for CSV values; xlsx export uses Drive)
+Boards, Manager and Dash share one cache per spreadsheet ID inside each server process. The same tab ID can exist in several workbooks. Passing `sheetId` selects a catalog workbook for that request without changing the restaurant selection. Invalid explicit IDs are rejected. Omitting the ID uses Settings.
+
+Boards share a batch read across tabs. Manager can request `single=1` for an individual tab. A forced board refresh shares a recent result only when all tabs are fresh. If Google returns an incomplete batch, the previous cache stays intact. Dash reads the board and drink tabs from the inventory definitions used by the editor.
+
+The health flag `catalogValidations` indicates support for workbook-specific validation rules. Manager checks the returned workbook ID before using them. After an uncertain addition, reload the inventory and look for the item before submitting again.
+
+### Optional Drive API
+
+CSV values and validation rules use Sheets. Drive provides optional revision metadata. The board XLSX endpoint is retired.
 
 Share the sheet with the service account as **Editor** (or Viewer if you only need read).
 

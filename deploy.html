@@ -144,7 +144,7 @@
       <label for="dry">Dry run (comment the plan, do not ship)</label>
     </div>
     <div class="row" id="confirm-row">
-      <input type="checkbox" name="confirm" id="confirm" checked />
+      <input type="checkbox" name="confirm" id="confirm" />
       <label for="confirm">I am shipping to the dining room. TVs will update.</label>
     </div>
 
@@ -155,7 +155,7 @@
     <div class="warn" id="summary">Shipping <strong>main</strong> → <strong>restaurant</strong> (website + API), Restaurant Copy.</div>
     <button type="submit" id="go">File deploy</button>
   </form>
-  <div class="advice" id="filed" hidden></div>
+  <div class="advice" id="filed" role="status" aria-live="polite" hidden></div>
   <a class="github-btn" id="latest-commit" href="https://github.com/OliTokiP/OliToki/commits/main" target="_blank" rel="noopener">Latest GitHub commit</a>
 
   <script src="js/surfaces.js?v=20261220dash"></script>
@@ -210,14 +210,14 @@
         (t === "restaurant" ? "Restaurant" : "Alpha");
       const dry = document.getElementById("dry").checked ? " · dry run" : "";
       document.getElementById("summary").innerHTML =
-        "Shipping <strong>" + src + "</strong> → <strong>" + t + "</strong> (" +
+        "Shipping <strong>" + esc(src) + "</strong> → <strong>" + t + "</strong> (" +
         ship() + "), " + sheet + " sheet" + dry + ".";
     }
     document.getElementById("promote").addEventListener("change", updateSummary);
     document.getElementById("dry").addEventListener("change", updateSummary);
     document.querySelector("[name=sourceRef]").addEventListener("input", updateSummary);
 
-    // Force the checkboxes/radios needed for a successful (actual push, non-dry) build by default.
+    // Keep the preferred destination, but require explicit dining room confirmation.
     // Default: Restaurant target + Restaurant Copy (as requested) + both + main + no dry.
     (function forceSuccessfulDefaults() {
       const restaurantTarget = document.querySelector('input[name="target"][value="restaurant"]');
@@ -231,7 +231,7 @@
       if (both) both.checked = true;
       if (mainSrc) mainSrc.checked = true;
       if (restaurantPin) restaurantPin.checked = true;
-      if (confirm) confirm.checked = true;
+      if (confirm) confirm.checked = false;
       if (dry) dry.checked = false;
 
       // promote is left off by default
@@ -413,17 +413,68 @@
         paintCommit(null);
       }
     }
-    probeLocal();
+    const endpoint = "/api/deploy/requests";
+    const pendingKey = "toki.pendingDeploy";
+    const submitButton = document.getElementById("go");
+    async function trackDeployment(fields) {
+      submitButton.disabled = true;
+      showFiled("<p>Preparing · Checking the source version…</p>");
+      let id = sessionStorage.getItem(pendingKey);
+      try {
+        let request;
+        if (fields) {
+          fields.requestId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+          sessionStorage.setItem(pendingKey, fields.requestId);
+          request = { method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify(fields) };
+        }
+        while (true) {
+          const url = request ? endpoint : endpoint + "?id=" + encodeURIComponent(id);
+          const response = await fetch(url, request || {cache:"no-store"});
+          const job = await response.json();
+          if (!response.ok || !job.id) {
+            if (response.status === 404 || response.status === 400) sessionStorage.removeItem(pendingKey);
+            throw new Error(job.error || "Could not confirm the request.");
+          }
+          request = null;
+          id = job.id;
+          if (job.done) sessionStorage.removeItem(pendingKey);
+          else sessionStorage.setItem(pendingKey, id);
+          const version = job.sha ? " · " + job.sha.slice(0,7) : "";
+          const heading = job.target + (job.dry ? " dry run" : "") + version;
+          const link = (url, label) => githubHref(url) ?
+            '<a target="_blank" rel="noopener" href="' + esc(url) + '">' + label + '</a>' : "";
+          showFiled("<p><strong>" + esc(job.stage) + "</strong> · " + esc(heading) +
+            "</p><p>" + esc(job.message) + "</p>" +
+            (job.warning ? "<p>" + esc(job.warning) + "</p>" : "") +
+            "<p>" + link(job.runUrl, "GitHub Actions") + " " + link(job.issueUrl, "Issue") + "</p>");
+          if (job.done) return;
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+      } catch (err) {
+        showFiled("<p>" + esc(err.message || err) + ' Check <a target="_blank" rel="noopener" href="https://github.com/' +
+          REPO + '/actions">GitHub Actions</a> before retrying.</p>');
+      } finally {
+        submitButton.disabled = false;
+        updateSummary();
+        if (sessionStorage.getItem(pendingKey)) submitButton.textContent = "Check status";
+      }
+    }
+    submitButton.disabled = true;
+    probeLocal().finally(() => {
+      if (sessionStorage.getItem(pendingKey)) trackDeployment();
+      else submitButton.disabled = false;
+    });
 
     document.getElementById("form").addEventListener("submit", (ev) => {
       ev.preventDefault();
+      if (submitButton.disabled) return;
+      if (sessionStorage.getItem(pendingKey)) return trackDeployment();
       const plan = planFromForm();
       if (plan.error) {
         alert(plan.error);
         return;
       }
-      const go = document.getElementById("go");
-
       if (!canFileLocally) {
         const w = window.open(githubFormUrl(plan.title, plan.body), "_blank", "noopener");
         if (w) {
@@ -442,54 +493,8 @@
         return;
       }
 
-      go.disabled = true;
-      const prev = go.textContent;
-      go.textContent = "Filing…";
-      fetch("/api/deploy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(plan.fields),
-      })
-        .then((r) =>
-          r.text().then((t) => {
-            let j = null;
-            try { j = t ? JSON.parse(t) : null; } catch (e) { j = null; }
-            return { ok: r.ok, j: j };
-          })
-        )
-        .then((res) => {
-          if (!res.ok || !res.j || !res.j.ok) {
-            throw new Error((res.j && res.j.error) || "Could not file on this Mac");
-          }
-          if (res.j.commit) paintCommit(res.j.commit);
-          const n = res.j.issueNumber ? "#" + res.j.issueNumber : "the GitHub issue";
-          const href = githubHref(res.j.issueUrl);
-          showFiled(
-            "<p><strong>Filed + dispatched.</strong> Push is starting. Stay here — Suite App does not need GitHub. Suite pings Notification Center when this ship is filed and when Actions finishes.</p>" +
-              (href
-                ? "<p><a href=\"" +
-                  href +
-                  "\" target=\"_blank\" rel=\"noopener\">This ship · " +
-                  esc(n) +
-                  "</a></p>"
-                : "")
-          );
-        })
-        .catch((err) => {
-          const url = githubFormUrl(plan.title, plan.body);
-          showFiled(
-            "<p><strong>Could not file from this Mac.</strong> " +
-              esc(err.message || err) +
-              "</p><p><a href=\"" +
-              url +
-              "\" target=\"_blank\" rel=\"noopener\">Open the GitHub issue form</a> in a new window.</p>"
-          );
-        })
-        .finally(() => {
-          go.disabled = false;
-          go.textContent = prev;
-          updateSummary();
-        });
+      document.getElementById("confirm").checked = false;
+      trackDeployment(plan.fields);
     });
   </script>
   <script src="js/env.js?v=20260818dep1"></script>

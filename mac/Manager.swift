@@ -29,16 +29,10 @@ struct Palette:Codable,Identifiable,Equatable {
         return NSImage(data:Data(svg.utf8)) ?? Home.art
     }
 }
-struct MenuBoard:Decodable,Identifiable {
-    let id,gid,menuTitle:String
-    let items:[[String:String]]
-    let settings:[String:String]
-}
 struct ManagerData:Decodable {
     let sheetId:String
     let themes:[Palette]
     let draft:[String:String]
-    let boards:[MenuBoard]
 }
 @MainActor final class ManagerStore:NSObject,ObservableObject,WKNavigationDelegate {
     @Published var data:ManagerData?
@@ -74,8 +68,7 @@ struct ManagerData:Decodable {
                 let raw = try await loader.callAsyncJavaScript("""
                 const p = await TOKI_MANAGER_SHEET.load({force:refresh});
                 const strings = obj => Object.fromEntries(Object.entries(obj).filter(([k,v]) => v!=null && typeof v!=='object').map(([k,v])=>[k,String(v)]));
-                return JSON.stringify({sheetId:p.sheetId,themes:p.themes,draft:strings(p.draft),
-                  boards:p.boards.map(b=>({id:String(b.id),gid:String(b.gid||''),menuTitle:b.menuTitle||b.title,settings:strings(b),items:(b.items||[]).map(strings)}))});
+                return JSON.stringify({sheetId:p.sheetId,themes:p.themes,draft:strings(p.draft)});
                 """,arguments:["refresh":force],in:nil,contentWorld:.page)
                 let model = try JSONDecoder().decode(ManagerData.self,from:Data((raw as? String ?? "").utf8))
                 guard let live = model.themes.first(where:{$0.name == model.draft["themeName"]}) else {throw Failure(problem:"Live theme missing from Themes Database")}
@@ -102,6 +95,7 @@ struct SharedEditor:NSViewRepresentable {
 }
 
 struct ManagerScreen:View {
+    let openWatch: () -> Void
     @EnvironmentObject var manager:ManagerStore
     @State var destination:String?
     @State var preview = ""
@@ -144,24 +138,13 @@ struct ManagerScreen:View {
                             ManagerForm(data:data,mode:"style",label:"Live Theme",values:["theme":manager.palette.name])
                             Button("Style, motion & background"){destination="#/menu/style"}
                             Divider()
-                            Text("Menu boards").font(pop(19,"Bold"))
-                            if data.boards.isEmpty {Text("Could not load board inventory. Refresh to retry.")}
-                            ForEach(data.boards) { b in
-                                DisclosureGroup(b.menuTitle) {
-                                    VStack(alignment:.leading,spacing:10) {
-                                        if ["1","2","3"].contains(b.id) {
-                                            ManagerForm(data:data,mode:"board",label:"Board Settings",values:b.settings)
-                                            ForEach(b.items.indices,id:\.self) { i in
-                                                let item = b.items[i]
-                                                if item["row"] != nil {
-                                                    ManagerForm(data:data,mode:"item",label:item["name"] ?? "Item",values:item,board:b)
-                                                }
-                                            }
-                                        }
-                                        Button(b.id == "4" ? "View announcements" : "Full editor & media"){destination="#/menu/board/"+b.id}
-                                    }.padding(.vertical,10)
+                            Button("Edit draft in Menu Watch",action:openWatch).buttonStyle(Primary())
+                            Text("Arrange items, match Toast choices and upload photos in a local draft.").font(pop(12))
+                            DisclosureGroup("Live inventory & media") {
+                                Text("These editors can save to the active workbook. Menu Watch drafts stay separate.").font(pop(12))
+                                ForEach(Array(["Bowls","Handhelds","Munchies","Drinks & Deals"].enumerated()),id:\.offset) { index, name in
+                                    Button(name){ destination = "#/menu/board/"+String(index+1) }
                                 }
-                                Divider()
                             }
                         }
                     }.padding(22)
@@ -175,7 +158,6 @@ struct ManagerForm:View {
     let data:ManagerData
     let mode,label:String
     let values:[String:String]
-    var board:MenuBoard?
     @EnvironmentObject var manager:ManagerStore
     @EnvironmentObject var service:Service
     @State private var fields:[String:String] = [:]
@@ -204,19 +186,10 @@ struct ManagerForm:View {
             payload = ["sourceId":values["dataSource"] ?? ""]
             for key in ["requireRestart","refreshTimer","systemFont","limitHeavyFilters","confirmSave","debugMode"] where fields[key] != values[key] {payload[key]=fields[key]}
         case "style":payload["theme"]=fields["theme"]
-        case "board":
-            payload["gid"]=values["gid"]
-            for key in ["menuTitle","familyPortrait","presentation","includeDescriptions"] where fields[key] != values[key] {payload[key]=fields[key]}
-        case "item":
-            guard let board,let row=Int(values["row"] ?? ""),row>0 else {error="Missing inventory row";return}
-            payload["row"]=row;payload["menu"]="board"+board.id;payload["gid"]=board.gid
-            payload["snapshot"]=original["snapshot"]
-            payload["item"]=fields["name"]
-            for key in ["price1","price2","price3","subtitle","description","include","isNew"] {payload[key]=fields[key]}
         default:return
         }
         do {
-            let raw = try await service.request("/api/manager/"+mode+(mode == "item" ? "/checked" : ""),body:payload)
+            let raw = try await service.request("/api/manager/"+mode,body:payload)
             let result = try JSONSerialization.jsonObject(with:raw) as? [String:Any]
             guard result?["ok"] as? Bool == true else {throw Failure(problem:"Save failed")}
             showing=false;manager.reload(force:true)
@@ -237,20 +210,7 @@ struct ManagerForm:View {
             Picker("Live theme",selection:value("theme")) {
                 ForEach(data.themes){Text($0.name).tag($0.name)}
             }
-        case "board":
-            TextField("Menu title",text:value("menuTitle"))
-            toggle("familyPortrait","Family portrait")
-            toggle("includeDescriptions","Include descriptions")
-            Picker("Presentation",selection:value("presentation")) {
-                Text("Ken Burns").tag("kenburns");Text("Slideshow").tag("slideshow");Text("Encore").tag("encore")
-            }
-        default:
-            TextField("Item",text:value("name"))
-            TextField("Subtitle",text:value("subtitle"))
-            TextField("Description",text:value("description"),axis:.vertical)
-            ForEach(1...3,id:\.self){i in TextField("Price "+String(i),text:value("price"+String(i)))}
-            toggle("include","Include on board")
-            toggle("isNew","New")
+        default: EmptyView()
         }
     }
     var body:some View {

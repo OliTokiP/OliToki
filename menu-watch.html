@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Menu Watch · OliToki</title>
+<link rel="stylesheet" href="css/menu-watch.css?v=5">
+<script defer src="js/watch-model.js?v=5"></script>
+<script defer src="js/box-pack.js?v=20261230order"></script>
+<script defer src="js/watch-format.js?v=5"></script>
+<script defer src="js/menuimg.js?v=20260828rf1"></script>
+<script defer src="js/watch-tools.js?v=5"></script>
+<script defer src="js/menu-watch.js?v=6"></script>
+</head>
+<body>
+<header>
+  <a href="suite.html" id="back">‹ Dash</a>
+  <strong>Local draft</strong><span id="saved">No live changes</span>
+  <button id="alerts">Notifications</button>
+  <button id="refresh">Reload</button>
+</header>
+<p id="status" role="status">Reading Toast and board inventories…</p>
+<main hidden>
+  <nav><button id="build" aria-pressed="true">Edit menu</button><button id="preview">List preview</button>
+  <button id="settings">Layout</button><span></span><button id="undo">Undo</button><button id="reset">Reset</button></nav>
+  <section id="editor">
+    <div class="destinations">
+      <div id="mainTabs" class="dest"></div>
+      <div id="tabs" class="dest"></div>
+    </div>
+    <div id="deals" hidden>Shared Drinks list <button id="messages">Announcements</button></div>
+    <div class="columns">
+      <section class="panel">
+        <h2>Toast <small id="count"></small></h2>
+        <input id="search" type="search" placeholder="Search Toast…" aria-label="Search Toast">
+        <div id="catalog"></div>
+      </section>
+      <section class="panel target">
+        <h2><span id="heading"></span><button id="custom">+ Item</button></h2>
+        <div class="dropBar"><div id="drop">Drop here to add</div><button id="findPrice" hidden></button></div>
+        <div id="rows"></div>
+      </section>
+    </div>
+    <section id="inlineList" hidden>
+      <div id="listSample" class="formatHost"></div>
+      <button id="enlarge" type="button" aria-label="Open larger list preview">Expand ↗</button>
+    </section>
+    <section id="boxPreview" hidden>
+      <div class="boxBar"><select id="boxTitle" aria-label="Board for box preview"></select>
+      <select id="packing" aria-label="Submenu layout">
+        <option value="best">Best fit</option><option value="ordered">My order</option><option value="columns">Columns</option>
+      </select>
+      <select id="alignment" aria-label="Text alignment"><option>Left</option><option>Center</option><option>Right</option></select>
+      <small id="boxInfo"></small></div>
+      <div id="crop" class="formatHost"></div>
+    </section>
+    <footer>Drag or use + to add. Drop onto a row to link. Click a row to edit.</footer>
+  </section>
+  <section id="boards" hidden>
+    <div id="boardTabs"></div>
+    <div id="footers"></div>
+    <div id="screen"></div>
+    <footer>Draft formatting only. Select a menu for a closer look.</footer>
+  </section>
+</main>
+<dialog id="notifications">
+  <h2>Notifications <button id="closeAlerts">Close</button></h2>
+  <p id="lastCheck"></p>
+  <p>Changes since the previous Toast check. Board edits never trigger alerts.</p>
+  <label><input type="checkbox" id="macAlerts"> Mac notifications</label>
+  <small id="phoneAlerts"></small>
+  <div class="actions"><select id="eventFilter" aria-label="Filter notifications"><option value="all">All</option><option value="new">New items</option><option value="price">Prices</option></select>
+    <button id="checkNow">Check now</button><button id="allRead">Mark all read</button></div>
+  <p id="notificationError" class="warning"></p>
+  <div id="events"></div>
+</dialog>
+<dialog id="edit">
+<form>
+  <h2>Edit draft item <small id="editState"></small></h2>
+  <details id="sourcePanel"><summary id="sourceSummary">Toast sources</summary><div id="sources"></div></details>
+  <div class="flags"><label><input type="checkbox" id="include"> Include on board<span id="includeMarker" class="marker"></span></label>
+  <label><input type="checkbox" id="fresh"> New sticker<span id="freshMarker" class="marker"></span></label></div>
+  <label>Board label<span id="labelMarker" class="marker"></span><input id="label" required></label>
+  <label>Subtitle<span id="subtitleMarker" class="marker"></span><input id="subtitle"></label>
+  <label id="descriptionField">Description<span id="descriptionMarker" class="marker"></span><textarea id="description" rows="3"></textarea></label>
+  <details id="originalCopy" hidden><summary>Compare Toast description</summary><div></div></details>
+  <label id="pricing">Pricing model<select id="model">
+    <option value="fixed">Fixed portion</option><option value="size">Linear tiered</option>
+    <option value="bundle">Volume bundling</option><option value="raw">Custom text</option>
+  </select></label>
+  <div id="priceTitle">Display price<span class="marker" id="priceMarker"></span></div>
+  <div id="priceDifferences"></div>
+  <small id="priceHint"></small>
+  <div class="prices" id="tiers"><input aria-label="Tier 1"><input aria-label="Tier 2"><input aria-label="Tier 3"></div>
+  <div class="prices"><input id="price" aria-label="Price 1"><input id="price2" aria-label="Price 2"><input id="price3" aria-label="Price 3"></div>
+  <label>Image<span id="imageMarker" class="marker"></span><input id="image" list="pictures" placeholder="Choose or enter a filename"></label>
+  <datalist id="pictures"></datalist>
+  <input id="photoFile" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+  <button id="choosePhoto" type="button">Upload image</button>
+  <small id="photoStatus" role="status"></small>
+  <div id="photoControls" hidden>
+    <canvas id="plate" width="1500" height="1000"></canvas>
+    <label>Size <input id="photo-scale" type="range" min="70" max="130"><output></output></label>
+    <label>Horizontal <input id="photo-x" type="range" min="-240" max="240"><output></output></label>
+    <label>Vertical <input id="photo-y" type="range" min="-160" max="160"><output></output></label>
+    <button type="button" id="resetPhoto">Reset framing</button>
+    <button type="button" id="discardPhoto">Discard upload</button>
+  </div>
+  <div id="mini"></div>
+  
+  <div class="actions"><button type="button" id="remove">Remove</button><span></span><button type="button" id="cancel">Cancel</button><button id="editDone" class="primary">Done</button></div>
+</form>
+</dialog>
+<dialog id="layout"><form>
+<h2 id="layoutTitle"></h2><div id="options"></div>
+<div class="actions"><button id="cancelLayout" type="button">Cancel</button><button class="primary">Done</button></div>
+</form></dialog>
+<dialog id="ann"><form>
+<h2>Board 4 · Announcements</h2>
+<div id="slides"></div>
+<div class="actions"><button type="button" id="addSlide">+ Slide</button><span></span><button type="button" id="cancelSlides">Cancel</button><button class="primary">Done</button></div>
+</form></dialog>
+<dialog id="matches">
+  <h2>Keep existing labels?</h2>
+  <p>Checked choices use existing board rows. Uncheck to add a separate row.</p>
+  <div id="suggestions"></div>
+  <div class="actions"><button id="decline">Cancel</button><button id="accept" class="primary">Add to draft</button></div>
+</dialog>
+<dialog id="confirm">
+  <h2>Reset the whole draft?</h2>
+  <p>Restore all loaded boards, submenus and announcements. Live menus stay unchanged.</p>
+  <div class="actions"><button id="keep">Cancel</button><button id="restore" class="primary">Reset draft</button></div>
+</dialog>
+</body></html>

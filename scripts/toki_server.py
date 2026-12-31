@@ -147,23 +147,8 @@ _BARE_SHEET_ID = re.compile(r"^[a-zA-Z0-9-_]{30,}$")
 # Cache: avoid hammering Google on every soft reload / multi-board open.
 # googleapiclient is serialized under _api_lock — without CSV cache, 8 parallel
 # board fetches become 8 sequential Google round-trips (20–45s each when slow).
-_meta_lock = threading.Lock()
-_meta_cache = {"at": 0, "title_by_gid": {}, "gid_by_title": {}}
-# sid -> {at, title_by_gid, gid_by_title} for catalog workbooks that are not
-# the live TV pointer (Settings A2). ?beta boards read Beta Copy this way.
-_sid_meta_cache: dict[str, dict] = {}
-_csv_lock = threading.Lock()
-# gid or "sid:gid" -> {"at": float, "text": str}
-_csv_cache: dict[str, dict] = {}
-# Drive modifiedTime/version of the catalog workbook the CSV cache was built from.
-_csv_book_rev: str = ""
-_csv_book_sid: str = ""
-# Single-flight for full-workbook batchGet (all tabs in one Google round-trip)
-_csv_batch_event: threading.Event | None = None
-_csv_batch_error: BaseException | None = None
-# Per-sid single-flight for foreign catalog batchGet (?beta / Manager Beta).
-_csv_sid_flight: dict[str, threading.Event] = {}
-_csv_sid_flight_error: dict[str, BaseException | None] = {}
+_books_lock = threading.Lock()
+_books: dict[str, _Workbook] = {}
 _rev_lock = threading.Lock()
 _rev_cache: dict = {"at": 0.0, "sid": "", "rev": None, "drive_ok": True}
 # Do not ask Drive more than once a second (all boards share this).
@@ -174,6 +159,8 @@ CSV_TTL = 90.0
 # Concurrent force=1 boards share one batchGet if a fetch landed this recently.
 CSV_FORCE_COALESCE_S = 8.0
 _settings_lock = threading.Lock()
+# Health reads only the snapshot lock. Slow Google operations use this separate gate.
+_settings_io_lock = threading.RLock()
 _settings_cache: dict = {"at": 0.0, "data": None}
 # Keep this above board-poll cadence. force=1 CSV must not re-read Settings
 # every time or the shared service account burns the 60 reads/min quota.
@@ -183,14 +170,15 @@ _SHEETS_NO_RETRY = threading.local()
 
 
 class _sheets_no_retry:
-    """Settings reads must fail fast on 429 and serve cache — 7 retries hang Manager."""
+    """Fail fast for Settings reads and never replay a non-idempotent insertion."""
 
     def __enter__(self):
+        self.previous = getattr(_SHEETS_NO_RETRY, "on", False)
         _SHEETS_NO_RETRY.on = True
         return self
 
     def __exit__(self, *exc):
-        _SHEETS_NO_RETRY.on = False
+        _SHEETS_NO_RETRY.on = self.previous
         return False
 
 
@@ -286,125 +274,12 @@ def _mac_notify(
     threading.Thread(target=go, name="mac-notify", daemon=True).start()
 
 
-def _watch_deploy_and_notify(
-    target: str,
-    issue_number,
-    issue_url: str,
-    dry: bool,
-) -> None:
-    """After a local File deploy, ping when GitHub Actions finishes."""
-    if _hosted():
-        return
-    label = "Restaurant" if str(target).strip().lower() == "restaurant" else "Testing"
-    n = str(issue_number or "").strip()
-    open_url = (issue_url or "").strip() or "http://127.0.0.1:8765/deploy.html"
-    filed_body = ("#" + n) if n else "GitHub Actions is running"
-    if dry:
-        filed_body = (filed_body + " — dry run").strip(" —")
+def _notify_deployment(job: dict) -> None:
+    label = job["target"].title() + (" dry run" if job["dry"] else " deployment")
     _mac_notify(
-        f"{label} ship filed",
-        filed_body,
-        subtitle="Deployer",
-        open_url=open_url,
-        tag="suite.deploy.filed",
+        label + " · " + job["stage"], job["message"], subtitle="Deployer",
+        open_url=job["runUrl"], tag="suite.deploy." + job["id"],
     )
-    if dry:
-        return
-
-    def go() -> None:
-        try:
-            from datetime import datetime
-
-            import toki_deploy
-
-            gh = toki_deploy._gh_bin()
-            env = toki_deploy._gh_env()
-            filed_at = time.time()
-            run_url = open_url
-
-            def _ts(raw: str) -> float:
-                s = str(raw or "").strip()
-                if s.endswith("Z"):
-                    s = s[:-1] + "+00:00"
-                try:
-                    return datetime.fromisoformat(s).timestamp()
-                except Exception:
-                    return 0.0
-
-            deadline = time.time() + 20 * 60
-            while time.time() < deadline:
-                r = subprocess.run(
-                    [
-                        gh,
-                        "run",
-                        "list",
-                        "--workflow",
-                        "deploy.yml",
-                        "--limit",
-                        "15",
-                        "--json",
-                        "databaseId,status,conclusion,url,createdAt",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    env=env,
-                )
-                if r.returncode != 0 or not (r.stdout or "").strip():
-                    time.sleep(4)
-                    continue
-                rows = json.loads(r.stdout)
-                if not isinstance(rows, list):
-                    time.sleep(4)
-                    continue
-                recent = [
-                    it
-                    for it in rows
-                    if isinstance(it, dict)
-                    and _ts(str(it.get("createdAt") or "")) >= filed_at - 25
-                ]
-                if not recent:
-                    time.sleep(4)
-                    continue
-                live = [
-                    it
-                    for it in recent
-                    if str(it.get("status") or "")
-                    in ("queued", "in_progress", "waiting", "pending")
-                ]
-                if live:
-                    run_url = str(live[0].get("url") or run_url)
-                    time.sleep(8)
-                    continue
-                successes = [
-                    it for it in recent if str(it.get("conclusion") or "") == "success"
-                ]
-                failures = [
-                    it for it in recent if str(it.get("conclusion") or "") == "failure"
-                ]
-                pick = (successes or failures or recent)[0]
-                run_url = str(pick.get("url") or run_url)
-                if successes:
-                    conc = "success"
-                    ok = True
-                elif failures:
-                    conc = "failure"
-                    ok = False
-                else:
-                    conc = str(pick.get("conclusion") or "cancelled")
-                    ok = False
-                _mac_notify(
-                    f"{label} ship " + ("finished" if ok else "failed"),
-                    conc + (f" · #{n}" if n else ""),
-                    subtitle="Deployer",
-                    open_url=run_url,
-                    tag="suite.deploy.done",
-                )
-                return
-        except Exception as e:
-            _log(f"deploy watch notify: {e}")
-
-    threading.Thread(target=go, name="deploy-watch", daemon=True).start()
 
 
 def _reexec_self(reason: str) -> None:
@@ -786,6 +661,35 @@ def _read_menuimg_package(folder_rel: str, stem: str) -> dict | None:
     }
 
 
+def _save_watch_image(body: dict) -> dict:
+    """Store a new local Manager-compatible package. Never mutate a sheet or an old plate."""
+    import uuid
+    from PIL import Image
+
+    menu = _ITEM_MENUS_BY_ID.get(body.get("menu"))
+    if not menu:
+        raise ValueError("Unknown inventory")
+    folder = menu["folder"]
+    name = _item_stem(body.get("name") or "Draft")[:46] + uuid.uuid4().hex
+
+    def webp(key, display=False):
+        raw, _ = _decode_image_payload(body.get(key))
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as im:
+            if max(im.size) > 2000 or (display and im.size != (1500, 1000)):
+                raise ValueError("Unexpected image dimensions")
+            buffer = io.BytesIO()
+            im.convert("RGBA").save(buffer, format="WEBP", quality=93)
+            return buffer.getvalue()
+
+    source, display = webp("source"), webp("display", True)
+    config = {field + "_1": int(body.get(field, default))
+              for field, default in (("scale", 100), ("x", 0), ("y", 0))}
+    package = _save_menuimg_package(folder, name, source, "Source.webp", "image/webp",
+                                    display, config)
+    return {"filename": package["filename"], "folder": folder,
+            "path": package["package"] + "/display.webp"}
+
+
 def _save_menuimg_package(
     folder_rel: str,
     stem: str,
@@ -1114,22 +1018,117 @@ def apply_force_source(data: dict) -> dict:
     return data
 
 
-def _flush_data_caches() -> None:
-    global _csv_batch_event, _csv_batch_error, _csv_book_rev, _csv_book_sid
-    with _csv_lock:
-        _csv_cache.clear()
-        _csv_batch_event = None
-        _csv_batch_error = None
-        _csv_book_rev = ""
-        _csv_book_sid = ""
-        _csv_sid_flight.clear()
-        _csv_sid_flight_error.clear()
-    with _meta_lock:
-        _meta_cache["at"] = 0
-        _meta_cache["title_by_gid"] = {}
-        _meta_cache["gid_by_title"] = {}
-        _sid_meta_cache.clear()
+class _Workbook:
+    """Cache one spreadsheet. Never look up the live pointer during a read."""
+
+    def __init__(self, sid: str):
+        self.sid = sid
+        self.lock = threading.RLock()
+        self.titles = {}
+        self.meta_at = 0.0
+        self.tabs = {}
+        self.revision = ""
+
+    def metadata(self, backend, force=False):
+        with self.lock:
+            if force or not self.titles or time.time() - self.meta_at >= META_TTL:
+                with backend._api_lock:
+                    result = backend.sheets.spreadsheets().get(
+                        spreadsheetId=self.sid, fields="sheets.properties(sheetId,title)"
+                    ).execute()
+                titles = {}
+                for tab in result.get("sheets") or []:
+                    props = tab["properties"]
+                    titles[str(props["sheetId"])] = props["title"]
+                if not titles:
+                    raise ValueError("No tabs returned for the selected spreadsheet")
+                # A rename can reuse a former title on a different tab.
+                if titles != self.titles:
+                    self.tabs.clear()
+                self.titles = titles
+                self.meta_at = time.time()
+            return {"title_by_gid": dict(self.titles),
+                    "gid_by_title": {v: k for k, v in self.titles.items()},
+                    "at": self.meta_at}
+
+    def title(self, backend, gid, force=False):
+        gid = str(gid)
+        title = self.metadata(backend, force)["title_by_gid"].get(gid)
+        if not title and not force:
+            title = self.metadata(backend, True)["title_by_gid"].get(gid)
+        if not title:
+            raise KeyError(f"No sheet with gid={gid}")
+        return title
+
+    @staticmethod
+    def _range(title):
+        return "'" + title.replace("'", "''") + "'"
+
+    def _fresh(self, gid, now, ttl):
+        return gid in self.tabs and now - self.tabs[gid][0] < ttl
+
+    def warm(self, backend, force=False):
+        # A second board waits here, then rechecks freshness. A lone Manager
+        # read cannot satisfy a forced refresh of the remaining tabs.
+        with self.lock:
+            titles = self.metadata(backend)["title_by_gid"]
+            now = time.time()
+            if force and all(self._fresh(g, now, CSV_FORCE_COALESCE_S) for g in titles):
+                return
+            need = [g for g in titles if force or not self._fresh(g, now, CSV_TTL)]
+            if not need:
+                return
+            with backend._api_lock:
+                result = backend.sheets.spreadsheets().values().batchGet(
+                    spreadsheetId=self.sid, ranges=[self._range(titles[g]) for g in need],
+                    majorDimension="ROWS", valueRenderOption="FORMATTED_VALUE",
+                ).execute()
+            ranges = result.get("valueRanges") or []
+            if len(ranges) != len(need):
+                raise ValueError("Incomplete Sheets response. Keeping the previous menu.")
+            texts = [backend._values_to_csv(r.get("values") or []) for r in ranges]
+            at = time.time()
+            self.tabs.update({g: (at, text) for g, text in zip(need, texts)})
+            if self.sid == backend.sheet_id:
+                self.revision = backend.workbook_rev(self.sid) or ""
+            _log(f"csv batchGet force={force} tabs={len(need)} fetch={at-now:.2f}s")
+
+    def csv(self, backend, gid, force=False, single=False):
+        gid = str(gid)
+        with self.lock:
+            if not force and self._fresh(gid, time.time(), CSV_TTL):
+                return self.tabs[gid][1]
+            if not single:
+                self.warm(backend, force)
+                if gid in self.tabs:
+                    return self.tabs[gid][1]
+            title = self.title(backend, gid)
+            rows = backend._read_values(self.sid, self._range(title))
+            text = backend._values_to_csv(rows)
+            self.tabs[gid] = (time.time(), text)
+            return text
+
+
+def _workbook(sid):
+    if not sid:
+        raise ValueError("Missing spreadsheet ID")
+    with _books_lock:
+        if sid not in _books:
+            _books[sid] = _Workbook(sid)
+        return _books[sid]
+
+
+def _flush_data_caches(sid=None) -> None:
+    # Detach old objects. A read already in progress may finish for its
+    # original caller but cannot refill the new cache after a write.
+    with _books_lock:
+        if sid:
+            _books.pop(sid, None)
+        else:
+            _books.clear()
     with _rev_lock:
+        if sid and _rev_cache["sid"] != sid:
+            return
         _rev_cache["at"] = 0.0
         _rev_cache["sid"] = ""
         _rev_cache["rev"] = None
@@ -1206,23 +1205,30 @@ class SheetsBackend:
         else:
             _log(f"spreadsheet={sheet_id}")
 
-    def _settings_rows(self) -> list:
-        sid = self.settings_sheet_id
-        if not sid:
-            return []
+    def _read_values(self, sid, a1, render="FORMATTED_VALUE"):
         with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=sid,
-                    range="Settings",
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
+            result = self.sheets.spreadsheets().values().get(
+                spreadsheetId=sid, range=a1, majorDimension="ROWS",
+                valueRenderOption=render,
+            ).execute()
         return result.get("values") or []
+
+    def _write_values(self, sid, data):
+        """Commit a group of cell edits once and expire only that workbook."""
+        if not data:
+            raise ValueError("nothing to write")
+        with self._api_lock:
+            try:
+                return self.sheets.spreadsheets().values().batchUpdate(
+                    spreadsheetId=sid,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ).execute()
+            finally:
+                # Google may have committed before the connection failed.
+                _flush_data_caches(sid)
+
+    def _settings_rows(self) -> list:
+        return self._read_values(self.settings_sheet_id, "Settings") if self.settings_sheet_id else []
 
     def _debugger_tab_title(self) -> str:
         if self._debugger_title:
@@ -1232,23 +1238,8 @@ class SheetsBackend:
             self._debugger_title = DEBUGGER_TAB
             return self._debugger_title
         try:
-            with self._api_lock:
-                meta = (
-                    self.sheets.spreadsheets()
-                    .get(
-                        spreadsheetId=sid,
-                        fields="sheets.properties(sheetId,title)",
-                    )
-                    .execute()
-                )
-            want = str(DEBUGGER_GID)
-            for sh in meta.get("sheets") or []:
-                p = sh.get("properties") or {}
-                if str(p.get("sheetId")) == want:
-                    title = str(p.get("title") or "").strip()
-                    if title:
-                        self._debugger_title = title
-                        return title
+            self._debugger_title = _workbook(sid).title(self, DEBUGGER_GID)
+            return self._debugger_title
         except Exception as e:
             _log(f"Debugger tab title lookup failed ({e}); using {DEBUGGER_TAB}")
         self._debugger_title = DEBUGGER_TAB
@@ -1259,27 +1250,19 @@ class SheetsBackend:
         if not sid:
             return []
         title = self._debugger_tab_title()
-        quoted = "'" + title.replace("'", "''") + "'"
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=sid,
-                    range=quoted,
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        return result.get("values") or []
+        return self._read_values(sid, _Workbook._range(title))
 
     def refresh_settings(self, force: bool = False) -> dict:
+        started = time.time()
+        with _settings_io_lock:
+            return self._refresh_settings(force, started)
+
+    def _refresh_settings(self, force, started):
         now = time.time()
         with _settings_lock:
             hit = _settings_cache.get("data")
             if (
-                not force
+                (not force or _settings_cache["at"] >= started)
                 and hit
                 and now - float(_settings_cache.get("at") or 0) < SETTINGS_TTL
             ):
@@ -1314,6 +1297,10 @@ class SheetsBackend:
             raise
 
     def write_settings(self, body: dict) -> dict:
+        with _settings_io_lock:
+            return self._write_settings(body)
+
+    def _write_settings(self, body: dict) -> dict:
         """Write System Settings into the OliToki Menu Settings workbook."""
         sid = (self.settings_sheet_id or "").strip()
         if not sid:
@@ -1453,16 +1440,7 @@ class SheetsBackend:
             rng = cell if "!" in cell else ("Settings!" + cell)
             data.append({"range": rng, "values": [[val]]})
         t0 = time.time()
-        with self._api_lock:
-            updated = (
-                self.sheets.spreadsheets()
-                .values()
-                .batchUpdate(
-                    spreadsheetId=sid,
-                    body={"valueInputOption": "USER_ENTERED", "data": data},
-                    )
-                .execute()
-            )
+        updated = self._write_values(sid, data)
         wrote = {k: v[1] for k, v in values.items()}
         self._patch_settings_cache_after_write(want_raw, wrote)
         _log(
@@ -1585,7 +1563,7 @@ class SheetsBackend:
             return empty_idx
         insert_at = end if catalog_idx is not None else last_named + 1
         _log(f"settings write: insert catalog row at {insert_at + 1} for {want!r}")
-        with self._api_lock:
+        with self._api_lock, _sheets_no_retry():
             self.sheets.spreadsheets().batchUpdate(
                 spreadsheetId=sid,
                 body={
@@ -1622,103 +1600,13 @@ class SheetsBackend:
         return live
 
     def refresh_meta(self, force: bool = False) -> dict:
-        now = time.time()
-        with _meta_lock:
-            if (
-                not force
-                and _meta_cache["title_by_gid"]
-                and now - _meta_cache["at"] < META_TTL
-            ):
-                return {
-                    "title_by_gid": dict(_meta_cache["title_by_gid"]),
-                    "gid_by_title": dict(_meta_cache["gid_by_title"]),
-                    "at": _meta_cache["at"],
-                }
-        with self._api_lock:
-            meta = (
-                self.sheets.spreadsheets()
-                .get(
-                    spreadsheetId=self.sheet_id,
-                    fields="sheets.properties(sheetId,title)",
-                )
-                .execute()
-            )
-        title_by_gid = {}
-        gid_by_title = {}
-        for sh in meta.get("sheets", []):
-            p = sh.get("properties", {})
-            gid = str(p.get("sheetId"))
-            title = p.get("title") or ""
-            title_by_gid[gid] = title
-            gid_by_title[title] = gid
-        with _meta_lock:
-            _meta_cache["at"] = time.time()
-            _meta_cache["title_by_gid"] = title_by_gid
-            _meta_cache["gid_by_title"] = gid_by_title
-            return {
-                "title_by_gid": dict(title_by_gid),
-                "gid_by_title": dict(gid_by_title),
-                "at": _meta_cache["at"],
-            }
+        return self.refresh_meta_for(self.sheet_id, force)
 
     def refresh_meta_for(self, spreadsheet_id: str, force: bool = False) -> dict:
-        """Tab map for a catalog workbook that is not the live TV pointer."""
-        sid = (spreadsheet_id or "").strip()
-        if not sid or sid == self.sheet_id:
-            return self.refresh_meta(force=force)
-        now = time.time()
-        with _meta_lock:
-            hit = _sid_meta_cache.get(sid)
-            if (
-                not force
-                and hit
-                and hit.get("title_by_gid")
-                and now - float(hit.get("at") or 0) < META_TTL
-            ):
-                return {
-                    "title_by_gid": dict(hit["title_by_gid"]),
-                    "gid_by_title": dict(hit["gid_by_title"]),
-                    "at": hit["at"],
-                }
-        with self._api_lock:
-            meta = (
-                self.sheets.spreadsheets()
-                .get(
-                    spreadsheetId=sid,
-                    fields="sheets.properties(sheetId,title)",
-                )
-                .execute()
-            )
-        title_by_gid = {}
-        gid_by_title = {}
-        for sh in meta.get("sheets", []):
-            p = sh.get("properties", {})
-            gid = str(p.get("sheetId"))
-            title = p.get("title") or ""
-            title_by_gid[gid] = title
-            gid_by_title[title] = gid
-        packed = {
-            "at": time.time(),
-            "title_by_gid": title_by_gid,
-            "gid_by_title": gid_by_title,
-        }
-        with _meta_lock:
-            _sid_meta_cache[sid] = packed
-            return {
-                "title_by_gid": dict(title_by_gid),
-                "gid_by_title": dict(gid_by_title),
-                "at": packed["at"],
-            }
+        return _workbook(spreadsheet_id or self.sheet_id).metadata(self, force)
 
     def title_for_gid(self, gid: str) -> str:
-        meta = self.refresh_meta()
-        title = meta["title_by_gid"].get(str(gid))
-        if not title:
-            meta = self.refresh_meta(force=True)
-            title = meta["title_by_gid"].get(str(gid))
-        if not title:
-            raise KeyError(f"No sheet with gid={gid}")
-        return title
+        return _workbook(self.sheet_id).title(self, gid)
 
     @staticmethod
     def _values_to_csv(values: list) -> str:
@@ -1785,403 +1673,46 @@ class SheetsBackend:
         rev = self.workbook_rev(sid)
         if rev:
             return rev
-        global _csv_book_rev, _csv_book_sid
-        with _csv_lock:
-            if _csv_book_sid == sid and _csv_book_rev:
-                return _csv_book_rev
-            if _csv_cache:
-                stamp = max(float(v.get("at") or 0) for v in _csv_cache.values())
-                return "t:" + str(int(stamp * 1000))
+        book = _workbook(sid)
+        with book.lock:
+            if book.revision:
+                return book.revision
+            if book.tabs:
+                return "t:" + str(int(max(v[0] for v in book.tabs.values()) * 1000))
         return ""
 
     def warm_csv_cache(self, force: bool = False) -> None:
-        """
-        Load *all* spreadsheet tabs into the CSV cache with one values.batchGet.
-
-        force=True: re-fetch from Google unless a fetch just landed (coalesce
-        parallel boards). Drive modifiedTime is not a skip signal — Sheets
-        cell edits often do not bump it, which froze live soft-refresh.
-        force=False: only fill missing/stale entries (TTL).
-        """
-        global _csv_batch_event, _csv_batch_error, _csv_book_rev, _csv_book_sid
-        now = time.time()
-        meta = self.refresh_meta(force=False)
-        title_by_gid = meta["title_by_gid"]
-        book_rev = self.workbook_rev(self.sheet_id) if force else None
-
-        with _csv_lock:
-            if force and _csv_cache and _csv_batch_event is None:
-                ages = [now - v["at"] for v in _csv_cache.values()]
-                # Concurrent boards all pass force=1 in the same wave → share one batch
-                if ages and max(ages) < CSV_FORCE_COALESCE_S:
-                    _log(
-                        f"csv batch: coalesce force "
-                        f"(cache max age {max(ages):.2f}s < {CSV_FORCE_COALESCE_S}s)"
-                    )
-                    return
-
-            need: list[tuple[str, str]] = []
-            for g, title in title_by_gid.items():
-                g = str(g)
-                hit = _csv_cache.get(g)
-                if force or not hit or now - hit["at"] >= CSV_TTL:
-                    need.append((g, title))
-            if not need:
-                return
-
-            # Single-flight: one batchGet, everyone else waits
-            if _csv_batch_event is not None:
-                wait_ev = _csv_batch_event
-            else:
-                wait_ev = None
-                _csv_batch_event = threading.Event()
-                _csv_batch_error = None
-
-        if wait_ev is not None:
-            _log("csv batch: join in-flight batchGet")
-            wait_ev.wait(timeout=180.0)
-            if _csv_batch_error is not None:
-                raise _csv_batch_error
-            return
-
-        t0 = time.time()
-        try:
-            with _csv_lock:
-                need = []
-                now = time.time()
-                for g, title in title_by_gid.items():
-                    g = str(g)
-                    hit = _csv_cache.get(g)
-                    if force or not hit or now - hit["at"] >= CSV_TTL:
-                        need.append((g, title))
-            if not need:
-                return
-
-            ranges = [
-                "'" + str(title).replace("'", "''") + "'" for _g, title in need
-            ]
-
-            with self._api_lock:
-                result = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .batchGet(
-                        spreadsheetId=self.sheet_id,
-                        ranges=ranges,
-                        majorDimension="ROWS",
-                        valueRenderOption="FORMATTED_VALUE",
-                    )
-                    .execute()
-                )
-            value_ranges = result.get("valueRanges") or []
-            filled = 0
-            now = time.time()
-            stamp = book_rev if force and book_rev else self.workbook_rev(self.sheet_id)
-            with _csv_lock:
-                for i, (g, title) in enumerate(need):
-                    vr = value_ranges[i] if i < len(value_ranges) else {}
-                    values = vr.get("values") or []
-                    text = self._values_to_csv(values)
-                    _csv_cache[g] = {"at": now, "text": text}
-                    filled += 1
-                if stamp:
-                    _csv_book_rev = stamp
-                    _csv_book_sid = self.sheet_id
-            _log(
-                f"csv batchGet force={force} tabs={filled}/{len(need)} "
-                f"fetch={time.time() - t0:.2f}s rev={stamp or '-'}"
-            )
-        except Exception as e:
-            _csv_batch_error = e
-            _log(f"csv batchGet failed after {time.time() - t0:.2f}s: {e}")
-            raise
-        finally:
-            with _csv_lock:
-                ev = _csv_batch_event
-                _csv_batch_event = None
-            if ev is not None:
-                ev.set()
+        _workbook(self.sheet_id).warm(self, force)
 
     def warm_csv_cache_sid(self, sid: str, force: bool = False) -> None:
-        """batchGet every tab of a catalog workbook that is not the TV pointer.
+        _workbook(sid or self.sheet_id).warm(self, force)
 
-        Does not flip self.sheet_id (Settings A2 / dining-room). Cache keys are
-        "sid:gid". Concurrent ?beta boards share one in-flight batchGet.
-        """
-        sid = (sid or "").strip()
-        if not sid or sid == self.sheet_id:
-            self.warm_csv_cache(force=force)
-            return
-        now = time.time()
-        meta = self.refresh_meta_for(sid, force=False)
-        title_by_gid = meta["title_by_gid"]
-        prefix = sid + ":"
-
-        with _csv_lock:
-            if force:
-                ages = [
-                    now - v["at"]
-                    for k, v in _csv_cache.items()
-                    if str(k).startswith(prefix)
-                ]
-                flight = _csv_sid_flight.get(sid)
-                if ages and max(ages) < CSV_FORCE_COALESCE_S and flight is None:
-                    _log(
-                        f"csv batch: coalesce force sid={sid} "
-                        f"(cache max age {max(ages):.2f}s < {CSV_FORCE_COALESCE_S}s)"
-                    )
-                    return
-            need: list[tuple[str, str]] = []
-            for g, title in title_by_gid.items():
-                g = str(g)
-                hit = _csv_cache.get(prefix + g)
-                if force or not hit or now - hit["at"] >= CSV_TTL:
-                    need.append((g, title))
-            if not need:
-                return
-            wait_ev = _csv_sid_flight.get(sid)
-            if wait_ev is not None:
-                pass
-            else:
-                wait_ev = None
-                _csv_sid_flight[sid] = threading.Event()
-                _csv_sid_flight_error[sid] = None
-
-        if wait_ev is not None:
-            _log(f"csv batch: join in-flight batchGet sid={sid}")
-            wait_ev.wait(timeout=180.0)
-            err = _csv_sid_flight_error.get(sid)
-            if err is not None:
-                raise err
-            return
-
-        t0 = time.time()
-        try:
-            with _csv_lock:
-                need = []
-                now = time.time()
-                for g, title in title_by_gid.items():
-                    g = str(g)
-                    hit = _csv_cache.get(prefix + g)
-                    if force or not hit or now - hit["at"] >= CSV_TTL:
-                        need.append((g, title))
-            if not need:
-                return
-            ranges = [
-                "'" + str(title).replace("'", "''") + "'" for _g, title in need
-            ]
-            with self._api_lock:
-                result = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .batchGet(
-                        spreadsheetId=sid,
-                        ranges=ranges,
-                        majorDimension="ROWS",
-                        valueRenderOption="FORMATTED_VALUE",
-                    )
-                    .execute()
-                )
-            value_ranges = result.get("valueRanges") or []
-            filled = 0
-            now = time.time()
-            with _csv_lock:
-                for i, (g, title) in enumerate(need):
-                    vr = value_ranges[i] if i < len(value_ranges) else {}
-                    values = vr.get("values") or []
-                    text = self._values_to_csv(values)
-                    _csv_cache[prefix + g] = {"at": now, "text": text}
-                    filled += 1
-            _log(
-                f"csv batchGet sid={sid} force={force} tabs={filled}/{len(need)} "
-                f"fetch={time.time() - t0:.2f}s"
-            )
-        except Exception as e:
-            _csv_sid_flight_error[sid] = e
-            _log(f"csv batchGet sid={sid} failed after {time.time() - t0:.2f}s: {e}")
-            raise
-        finally:
-            with _csv_lock:
-                ev = _csv_sid_flight.pop(sid, None)
-            if ev is not None:
-                ev.set()
+    def _read_book(self, sheet_id=None, force_settings=False):
+        if sheet_id:
+            sid, _ = self.resolve_catalog_sheet_id(sheet_id)
+        else:
+            live = self.apply_live_sheet(force_settings=force_settings)
+            sid = live.get("sheetId") or self.fallback_sheet_id
+        return _workbook(sid)
 
     def csv_for_gid(self, gid: str, force: bool = False, sheet_id: str | None = None) -> str:
-        """
-        Fetch sheet values by gid.
-        force=True (menu hard/soft refresh): re-batchGet unless coalesce window.
-        force=False: serve CSV_TTL cache when warm.
-        Optional sheet_id reads that catalog workbook without flipping A2.
-        """
+        return self._read_book(sheet_id).csv(self, gid, force)
+
+    def csv_for_gid_one(self, gid: str, force: bool = False, sheet_id: str | None = None) -> str:
+        return self._read_book(sheet_id).csv(self, gid, force, single=True)
+
+    def validations_for_settings_row(self, gid: str, force: bool = False, sheet_id=None) -> dict:
+        """Read Manager controls from the same workbook as the style values."""
         gid = str(gid)
-        now = time.time()
-        want_sid = ""
-        if sheet_id:
-            want_sid, _name = self.resolve_catalog_sheet_id(sheet_id)
-        if want_sid and want_sid != self.sheet_id:
-            cache_key = want_sid + ":" + gid
-            if not force:
-                with _csv_lock:
-                    hit = _csv_cache.get(cache_key)
-                    if hit and now - hit["at"] < CSV_TTL:
-                        _log(
-                            f"csv gid={gid} sid={want_sid} cache hit "
-                            f"age={now - hit['at']:.1f}s"
-                        )
-                        return hit["text"]
-            self.warm_csv_cache_sid(want_sid, force=force)
-            with _csv_lock:
-                hit = _csv_cache.get(cache_key)
-                if hit:
-                    if force:
-                        _log(
-                            f"csv gid={gid} sid={want_sid} after force-batch "
-                            f"age={now - hit['at']:.2f}s"
-                        )
-                    return hit["text"]
-            return self.csv_for_gid_one(gid, force=True, sheet_id=want_sid)
-        # Settings TTL already covers Data Source flips. Board force-refresh
-        # must not spend a Settings read — that is how we hit 60/min.
-        self.apply_live_sheet(force_settings=False)
-
-        if not force:
-            with _csv_lock:
-                hit = _csv_cache.get(gid)
-                if hit and now - hit["at"] < CSV_TTL:
-                    _log(f"csv gid={gid} cache hit age={now - hit['at']:.1f}s")
-                    return hit["text"]
-
-        # One Google round-trip fills every tab — multi-board shares single-flight
-        self.warm_csv_cache(force=force)
-
-        with _csv_lock:
-            hit = _csv_cache.get(gid)
-            if hit:
-                if force:
-                    _log(f"csv gid={gid} after force-batch age={now - hit['at']:.2f}s")
-                return hit["text"]
-
-        # Tab missing from workbook meta or batch — last-resort single get
-        t0 = time.time()
-        title = self.title_for_gid(gid)
-        safe = "'" + title.replace("'", "''") + "'"
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=self.sheet_id,
-                    range=safe,
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        text = self._values_to_csv(result.get("values") or [])
-        with _csv_lock:
-            _csv_cache[gid] = {"at": time.time(), "text": text}
-        _log(
-            f"csv gid={gid} title={title!r} single-get "
-            f"fetch={time.time() - t0:.2f}s bytes={len(text)}"
-        )
-        return text
-
-    def csv_for_gid_one(
-        self, gid: str, force: bool = False, sheet_id: str | None = None
-    ) -> str:
-        """One tab only. Does not batchGet the rest of the workbook.
-
-        Optional sheet_id (catalog workbook) reads that spreadsheet without
-        flipping the live TV pointer (Settings A2).
-        """
-        gid = str(gid)
-        now = time.time()
-        want_sid = ""
-        if sheet_id:
-            want_sid, _name = self.resolve_catalog_sheet_id(sheet_id)
-        if want_sid and want_sid != self.sheet_id:
-            cache_key = want_sid + ":" + gid
-            if not force:
-                with _csv_lock:
-                    hit = _csv_cache.get(cache_key)
-                    if hit and now - hit["at"] < CSV_TTL:
-                        _log(
-                            f"csv gid={gid} sid={want_sid} single cache hit "
-                            f"age={now - hit['at']:.1f}s"
-                        )
-                        return hit["text"]
-            t0 = time.time()
-            title = self._tab_title_for_gid(want_sid, gid)
-            safe = "'" + title.replace("'", "''") + "'"
-            with self._api_lock:
-                result = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .get(
-                        spreadsheetId=want_sid,
-                        range=safe,
-                        majorDimension="ROWS",
-                        valueRenderOption="FORMATTED_VALUE",
-                    )
-                    .execute()
-                )
-            text = self._values_to_csv(result.get("values") or [])
-            with _csv_lock:
-                _csv_cache[cache_key] = {"at": time.time(), "text": text}
-            _log(
-                f"csv gid={gid} sid={want_sid} title={title!r} single-only "
-                f"force={force} fetch={time.time() - t0:.2f}s bytes={len(text)}"
-            )
-            return text
-        self.apply_live_sheet(force_settings=False)
-        if not force:
-            with _csv_lock:
-                hit = _csv_cache.get(gid)
-                if hit and now - hit["at"] < CSV_TTL:
-                    _log(
-                        f"csv gid={gid} single cache hit "
-                        f"age={now - hit['at']:.1f}s"
-                    )
-                    return hit["text"]
-        t0 = time.time()
-        title = self.title_for_gid(gid)
-        safe = "'" + title.replace("'", "''") + "'"
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=self.sheet_id,
-                    range=safe,
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        text = self._values_to_csv(result.get("values") or [])
-        with _csv_lock:
-            _csv_cache[gid] = {"at": time.time(), "text": text}
-        _log(
-            f"csv gid={gid} title={title!r} single-only "
-            f"force={force} fetch={time.time() - t0:.2f}s bytes={len(text)}"
-        )
-        return text
-
-    def validations_for_settings_row(self, gid: str, force: bool = False) -> dict:
-        """
-        Read data-validation rules on the Settings data row for a revised tab
-        (label → headers → values). Keyed by header name for Menu Manager.
-        """
-        gid = str(gid)
-        self.apply_live_sheet(force_settings=force)
-        title = self.title_for_gid(gid)
-        safe = "'" + title.replace("'", "''") + "'!A1:Z40"
+        book = self._read_book(sheet_id, force_settings=force)
+        title = book.title(self, gid)
+        safe = _Workbook._range(title) + "!A1:Z40"
         t0 = time.time()
         with self._api_lock:
             result = (
                 self.sheets.spreadsheets()
                 .get(
-                    spreadsheetId=self.sheet_id,
+                    spreadsheetId=book.sid,
                     ranges=[safe],
                     includeGridData=True,
                     fields=(
@@ -2243,7 +1774,7 @@ class SheetsBackend:
                 f"validations gid={gid}: no Settings header "
                 f"({time.time() - t0:.2f}s)"
             )
-            return {"gid": gid, "title": title, "fields": {}}
+            return {"sheetId": book.sid, "gid": gid, "title": title, "fields": {}}
 
         headers = rows[header_idx].get("values") or []
         data = rows[header_idx + 1].get("values") or []
@@ -2278,71 +1809,41 @@ class SheetsBackend:
             f"validations gid={gid} fields={len(fields)} "
             f"fetch={time.time() - t0:.2f}s"
         )
-        return {"gid": gid, "title": title, "fields": fields}
+        return {"sheetId": book.sid, "gid": gid, "title": title, "fields": fields}
 
-    def catalog_sheet_ids(self) -> set[str]:
-        live = self.refresh_settings(force=False)
-        ids: set[str] = set()
-        for extra in (self.sheet_id, self.fallback_sheet_id):
-            sid = extract_spreadsheet_id(extra or "")
-            if sid:
-                ids.add(sid)
-        for c in live.get("catalog") or []:
-            if not isinstance(c, dict):
-                continue
-            sid = extract_spreadsheet_id(
-                c.get("sheetId") or c.get("url") or ""
-            )
-            if sid:
-                ids.add(sid)
-        return ids
+    @staticmethod
+    def _catalog(live):
+        result = {}
+        for entry in live.get("catalog") or []:
+            if isinstance(entry, dict):
+                sid = extract_spreadsheet_id(entry.get("sheetId") or entry.get("url") or "")
+                if sid:
+                    result.setdefault(sid, str(entry.get("name") or "").strip())
+        return result
 
     def resolve_catalog_sheet_id(self, requested: str | None) -> tuple[str, str]:
-        """Return (spreadsheet_id, source_name) for a catalog workbook."""
+        """Resolve once. A bad explicit selection must never become a live write."""
         live = self.refresh_settings(force=False)
-        catalog = [
-            c for c in (live.get("catalog") or []) if isinstance(c, dict)
-        ]
-        want = extract_spreadsheet_id(requested or "")
-        if want:
-            if want not in self.catalog_sheet_ids():
+        if requested:
+            want = extract_spreadsheet_id(requested)
+            catalog = self._catalog(live)
+            if not want or (want not in catalog and want not in (
+                live.get("sheetId"), self.fallback_sheet_id
+            )):
                 raise ValueError("sheetId is not a catalog data source")
-            for c in catalog:
-                sid = extract_spreadsheet_id(
-                    c.get("sheetId") or c.get("url") or ""
-                )
-                if sid == want:
-                    return want, str(c.get("name") or "").strip()
-            return want, ""
-        sid = extract_spreadsheet_id(
-            (live.get("sheetId") or self.sheet_id or self.fallback_sheet_id or "")
-        )
+            return want, catalog.get(want, "")
+        sid = extract_spreadsheet_id(live.get("sheetId") or self.sheet_id or self.fallback_sheet_id)
         if not sid:
             raise ValueError("no data source spreadsheet")
         return sid, str(live.get("sourceName") or live.get("dataSource") or "").strip()
 
     def _style_tab_title(self, spreadsheet_id: str) -> str:
-        with self._api_lock:
-            meta = (
-                self.sheets.spreadsheets()
-                .get(
-                    spreadsheetId=spreadsheet_id,
-                    fields="sheets.properties(sheetId,title)",
-                )
-                .execute()
-            )
-        want_gid = str(STYLE_THEME_GID)
-        named = []
-        for sh in meta.get("sheets") or []:
-            p = sh.get("properties") or {}
-            title = str(p.get("title") or "")
-            if str(p.get("sheetId")) == want_gid:
+        titles = self.refresh_meta_for(spreadsheet_id, force=True)["title_by_gid"]
+        if str(STYLE_THEME_GID) in titles:
+            return titles[str(STYLE_THEME_GID)]
+        for title in titles.values():
+            if re.sub(r"[^a-z0-9]+", "", title.lower()) == "styleandtheme":
                 return title
-            folded = re.sub(r"[^a-z0-9]+", "", title.lower())
-            if folded == "styleandtheme" and "(old)" not in title.lower():
-                named.append(title)
-        if named:
-            return named[0]
         raise KeyError("Style and Theme tab not found")
 
     @staticmethod
@@ -2622,21 +2123,9 @@ class SheetsBackend:
     def write_style(self, body: dict, sheet_id: str | None = None) -> dict:
         sid, source_name = self.resolve_catalog_sheet_id(sheet_id)
         title = self._style_tab_title(sid)
-        safe_title = "'" + title.replace("'", "''") + "'"
+        safe_title = _Workbook._range(title)
         t0 = time.time()
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=sid,
-                    range=safe_title + "!A1:Z40",
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        rows = result.get("values") or []
+        rows = self._read_values(sid, safe_title + "!A1:Z40")
         header_idx, data_idx, cols = self._settings_layout(rows)
         field_a1 = {
             "themeselector": self._a1_for(
@@ -2859,22 +2348,7 @@ class SheetsBackend:
             if fold in field_a1
         ]
         data.extend(extra)
-        if not data:
-            raise ValueError("nothing to write")
-        with self._api_lock:
-            updated = (
-                self.sheets.spreadsheets()
-                .values()
-                .batchUpdate(
-                    spreadsheetId=sid,
-                    body={
-                        "valueInputOption": "USER_ENTERED",
-                        "data": data,
-                    },
-                )
-                .execute()
-            )
-        _flush_data_caches()
+        updated = self._write_values(sid, data)
         ranges = [
             (u.get("updatedRange") or "")
             for u in (updated.get("responses") or [])
@@ -2934,25 +2408,8 @@ class SheetsBackend:
         raise ValueError("invalid encoreSpot")
 
     def _tab_title_for_gid(self, spreadsheet_id: str, gid: str) -> str:
-        want = str(gid or "").strip()
-        if not want:
-            raise ValueError("missing gid")
-        with self._api_lock:
-            meta = (
-                self.sheets.spreadsheets()
-                .get(
-                    spreadsheetId=spreadsheet_id,
-                    fields="sheets.properties(sheetId,title)",
-                )
-                .execute()
-            )
-        for sh in meta.get("sheets") or []:
-            p = sh.get("properties") or {}
-            if str(p.get("sheetId")) == want:
-                title = str(p.get("title") or "").strip()
-                if title:
-                    return title
-        raise KeyError("No sheet with gid=" + want)
+        # Writes must check the current title, even within the metadata TTL.
+        return _workbook(spreadsheet_id).title(self, gid, force=True)
 
     @staticmethod
     def _as_bool01(raw) -> str:
@@ -3001,6 +2458,30 @@ class SheetsBackend:
                 break
             data.append((i, row))
         return header_idx, data_start, headers, data
+
+    def dashboard_inventory(self) -> list:
+        """Read one workbook throughout a Toast comparison, even if Settings changes."""
+        book = self._read_book()
+        items = []
+        with book.lock:
+            for menu in ITEM_MENUS:
+                if menu["kind"] != "board" and menu["id"] != "drinks":
+                    continue
+                rows = list(csv.reader(io.StringIO(book.csv(self, menu["gid"]))))
+                _, _, headers, data = self._inventory_data(rows)
+                cols = [self._header_fold(h) for h in headers]
+                prices = [i for i, h in enumerate(cols)
+                          if h in ("price", "itemprice", "price1", "price2", "price3")]
+                if "item" not in cols or "include" not in cols or not prices:
+                    raise ValueError("Check inventory headers on " + menu["label"])
+                name_col, include_col = cols.index("item"), cols.index("include")
+                for _, row in data:
+                    name = _cell(row, name_col)
+                    if name and _item_bool01(_cell(row, include_col), "0") == "1":
+                        items.append([name, [v for i in prices if (v := _cell(row, i))]])
+        if not items:
+            raise ValueError("Empty inventory")
+        return items
 
     def _apply_item_fields(self, row: list, headers: list, item: dict) -> None:
         """Overlay Inventory cells from a Manager item payload when present."""
@@ -3122,24 +2603,12 @@ class SheetsBackend:
         sid, source_name = self.resolve_catalog_sheet_id(sheet_id)
         gid = str(body.get("gid") or "").strip()
         title = self._tab_title_for_gid(sid, gid)
-        safe_title = "'" + title.replace("'", "''") + "'"
+        safe_title = _Workbook._range(title)
         items = body.get("items")
         want_inv = isinstance(items, list)
         prune_inv = bool(body.get("pruneItems") or body.get("prune"))
         t0 = time.time()
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=sid,
-                    range=safe_title + ("!A1:Z200" if want_inv else "!A1:Z12"),
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        rows = result.get("values") or []
+        rows = self._read_values(sid, safe_title + ("!A1:Z200" if want_inv else "!A1:Z12"))
         _header_idx, data_idx, cols = self._settings_layout(rows)
         field_a1 = {
             "menutitle": self._a1_for(cols, ["menutitle", "title"], data_idx, 0),
@@ -3195,11 +2664,7 @@ class SheetsBackend:
                 first = current[0][0]
                 if first != self._inventory_layout(rows)[1] or current[-1][0] != first + len(current) - 1:
                     raise ValueError("Remove empty inventory rows before reordering.")
-                with self._api_lock:
-                    raw = self.sheets.spreadsheets().values().get(
-                        spreadsheetId=sid, range=f"{safe_title}!A{first+1}:Z{first+len(current)}",
-                        valueRenderOption="FORMULA",
-                    ).execute().get("values", [])
+                raw = self._read_values(sid, f"{safe_title}!A{first+1}:Z{first+len(current)}", "FORMULA")
                 if any(str(v).startswith("=") for r in raw for v in r):
                     raise ValueError("Reorder rows with formulas directly in Google Sheets.")
             padded, data_start, item_rows, old_count = self._reorder_inventory(
@@ -3229,28 +2694,9 @@ class SheetsBackend:
                     }
                 )
             wrote_inv = True
-        if not data:
-            raise ValueError("nothing to write")
-        with self._api_lock:
-            updated = (
-                self.sheets.spreadsheets()
-                .values()
-                .batchUpdate(
-                    spreadsheetId=sid,
-                    body={
-                        "valueInputOption": "USER_ENTERED",
-                        "data": data,
-                    },
-                )
-                .execute()
-            )
-        _flush_data_caches()
+        updated = self._write_values(sid, data)
         if item_rows:
-            with self._api_lock:
-                saved_rows = self.sheets.spreadsheets().values().get(
-                    spreadsheetId=sid, range=safe_title + "!A1:Z200",
-                    valueRenderOption="FORMATTED_VALUE",
-                ).execute().get("values", [])
+            saved_rows = self._read_values(sid, safe_title + "!A1:Z200")
             for record in item_rows:
                 idx = record["row"] - 1
                 if idx >= len(saved_rows) or _cell(saved_rows[idx], 0) != record["name"]:
@@ -3280,22 +2726,8 @@ class SheetsBackend:
 
     def list_item_menus(self) -> dict:
         live = self.refresh_settings(force=False) or {}
-        catalogs = []
-        for c in live.get("catalog") or []:
-            if not isinstance(c, dict):
-                continue
-            sid = extract_spreadsheet_id(
-                c.get("sheetId") or c.get("url") or ""
-            )
-            if not sid:
-                continue
-            catalogs.append(
-                {
-                    "id": sid,
-                    "name": str(c.get("name") or "").strip(),
-                    "sheetId": sid,
-                }
-            )
+        catalogs = [{"id": sid, "name": name, "sheetId": sid}
+                    for sid, name in self._catalog(live).items()]
         return {
             "ok": True,
             "menus": [dict(m) for m in ITEM_MENUS],
@@ -3457,21 +2889,9 @@ class SheetsBackend:
         sid, source_name = self.resolve_catalog_sheet_id(sheet_id)
         gid = str(body.get("gid") or spec["gid"] or "").strip()
         title = self._tab_title_for_gid(sid, gid)
-        safe_title = "'" + title.replace("'", "''") + "'"
+        safe_title = _Workbook._range(title)
         t0 = time.time()
-        with self._api_lock:
-            result = (
-                self.sheets.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=sid,
-                    range=safe_title + "!A1:Z200",
-                    majorDimension="ROWS",
-                    valueRenderOption="FORMATTED_VALUE",
-                )
-                .execute()
-            )
-        rows = result.get("values") or []
+        rows = self._read_values(sid, safe_title + "!A1:Z200")
         _header_idx, data_start, headers = self._inventory_layout(rows)
         cols: dict[str, int] = {}
         for c, h in enumerate(headers):
@@ -3679,48 +3099,39 @@ class SheetsBackend:
                                     "values": [[value]]})
             wrote_range = ", ".join(change["range"] for change in changes)
             if changes:
-                with self._api_lock:
-                    api = self.sheets.spreadsheets().values()
-                    if raw_image or raw_source:
-                        # Upload may take seconds. Recheck after it finishes.
-                        latest = api.get(spreadsheetId=sid, range=safe_title + "!A1:Z200",
-                                         valueRenderOption="FORMATTED_VALUE").execute().get("values", [])
-                        _, _, latest_headers = self._inventory_layout(latest)
-                        _check_inventory_snapshot(body.get("snapshot"), latest_headers,
-                                                  latest[target_row - 1] if len(latest) >= target_row else [])
-                    updated = api.batchUpdate(spreadsheetId=sid, body={
-                        "valueInputOption": "USER_ENTERED", "data": changes,
-                    }).execute()
-                    _flush_data_caches()
-                    if updated.get("totalUpdatedCells") != len(changes):
-                        raise ValueError("Could not verify this save. Reload before retrying.")
+                if raw_image or raw_source:
+                    # Upload may take seconds. Recheck after it finishes.
+                    latest = self._read_values(sid, safe_title + "!A1:Z200")
+                    _, _, latest_headers = self._inventory_layout(latest)
+                    _check_inventory_snapshot(body.get("snapshot"), latest_headers,
+                                              latest[target_row - 1] if len(latest) >= target_row else [])
+                updated = self._write_values(sid, changes)
+                if updated.get("totalUpdatedCells") != len(changes):
+                    raise ValueError("Could not verify this save. Reload before retrying.")
             excel_row = target_row
             action = "update"
         else:
             append_range = f"{safe_title}!A{data_start + 1}"
-            with self._api_lock:
-                updated = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .append(
+            try:
+                with self._api_lock, _sheets_no_retry():
+                    updated = self.sheets.spreadsheets().values().append(
                         spreadsheetId=sid,
                         range=append_range,
                         valueInputOption="USER_ENTERED",
                         insertDataOption="INSERT_ROWS",
                         body={"values": [row]},
-                    )
-                    .execute()
-                )
+                    ).execute()
+            except Exception as exc:
+                raise ValueError("Could not confirm the new item. Reload and check the menu before retrying.") from exc
+            finally:
+                _flush_data_caches(sid)
             updates = updated.get("updates") or updated
             wrote_range = str(updates.get("updatedRange") or "")
-            excel_row = self._a1_first_row(wrote_range) or (data_start + 1)
+            excel_row = self._a1_first_row(wrote_range)
+            if not excel_row or excel_row <= data_start:
+                raise ValueError("Could not verify the new row. Reload before retrying.")
             action = "append"
-        _flush_data_caches()
-        with self._api_lock:
-            saved = self.sheets.spreadsheets().values().get(
-                spreadsheetId=sid, range=f"{safe_title}!A{excel_row}:Z{excel_row}",
-                valueRenderOption="FORMATTED_VALUE",
-            ).execute().get("values") or [[]]
+        saved = self._read_values(sid, f"{safe_title}!A{excel_row}:Z{excel_row}") or [[]]
         if _cell(saved[0], 0) != name:
             raise ValueError("Could not verify saved item. Reload before retrying.")
         _log(
@@ -3792,7 +3203,7 @@ class SheetsBackend:
         sid, source_name = self.resolve_catalog_sheet_id(sheet_id)
         gid = str(body.get("gid") or spec["gid"] or "").strip()
         title = self._tab_title_for_gid(sid, gid)
-        safe_title = "'" + title.replace("'", "''") + "'"
+        safe_title = _Workbook._range(title)
         wrote_range = ""
         excel_row = 0
         raw_row = body.get("row") if "row" in body else body.get("rowIndex")
@@ -3805,19 +3216,7 @@ class SheetsBackend:
             except (TypeError, ValueError):
                 target_row = None
         if target_row:
-            with self._api_lock:
-                result = (
-                    self.sheets.spreadsheets()
-                    .values()
-                    .get(
-                        spreadsheetId=sid,
-                        range=safe_title + "!A1:Z200",
-                        majorDimension="ROWS",
-                        valueRenderOption="FORMATTED_VALUE",
-                    )
-                    .execute()
-                )
-            rows = result.get("values") or []
+            rows = self._read_values(sid, safe_title + "!A1:Z200")
             _header_idx, data_start, headers = self._inventory_layout(rows)
             if target_row < data_start + 1:
                 raise ValueError("row is not in Inventory")
@@ -3849,7 +3248,7 @@ class SheetsBackend:
                 original.append("")
             original[img_col] = image_cell
             excel_row = target_row
-            _flush_data_caches()
+            _flush_data_caches(sid)
         _log(
             f"media write {source_name or sid} menu={menu_id} item={name!r} "
             f"row={excel_row} gcs={bool(image_info.get('gcsUrl'))}"
@@ -4039,6 +3438,20 @@ def make_handler(
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(root), **kwargs)
 
+        def send_head(self):
+            # SimpleHTTPRequestHandler handles both GET and HEAD, including
+            # URL decoding. Check the resolved target before opening a file.
+            target = Path(self.translate_path(self.path)).resolve()
+            base = root.resolve()
+            key = api.get("key_path")
+            if (not target.is_relative_to(base)
+                    or any(part.lower() in {"secrets", ".git"} for part in target.relative_to(base).parts)
+                    or target.name.lower() == DEFAULT_KEY.name
+                    or (key and target == key.resolve())):
+                self.send_error(404, "Not found")
+                return None
+            return super().send_head()
+
         def _backend(self):
             return api.get("backend")
 
@@ -4094,14 +3507,34 @@ def make_handler(
 
         def do_POST(self):
             parsed = urlparse(self.path)
-            if parsed.path == "/api/dash/import" and "dash" in api:
-                if self.headers.get("Sec-Fetch-Site") != "same-origin" and self.headers.get("Origin") != "http://" + self.headers.get("Host", ""):
+            if parsed.path in ("/api/dash/image", "/api/dash/notifications") and "dash" in api:
+                host = self.headers.get("Host", "")
+                if (self.client_address[0] not in ("127.0.0.1", "::1")
+                        or host.split(":")[0] not in ("localhost", "127.0.0.1")
+                        or self.headers.get("Origin") != "http://" + host
+                        or self.headers.get("X-Toki-Dash") != "1"):
                     return self._json(403, {})
-                body, error = self._read_json_body()
+                upload = parsed.path.endswith("/image")
+                body, error = self._read_json_body(28_000_000 if upload else 100_000)
+                if error:
+                    return self._json(400, error)
+                if upload:
+                    try:
+                        return self._json(200, _save_watch_image(body))
+                    except Exception as exc:
+                        _log(f"Menu Watch upload failed ({type(exc).__name__})")
+                        return self._json(400, {"error": "Cannot save this image. Check the image and local food-pics folder."})
+                watch = api["watch"]
+                action = body.get("action")
+                if action == "check":
+                    return self._json(200, watch.refresh())
+                if action not in ("read", "mac-on", "mac-off"):
+                    return self._json(400, {"error": "Unknown notification action"})
                 try:
-                    return self._json(200, api["dash"].preview(self._backend(), body))
+                    watch.update(action, body.get("ids", []))
+                    return self._json(200, watch.status)
                 except Exception:
-                    return self._json(400, {"error": "Check CSV headers and board connection"})
+                    return self._json(503, {"error": "Could not save notification settings."})
             if parsed.path == "/api/sys/restart":
                 # Suite Health. Laptop only — never bounce Cloud Run.
                 if api_only or _hosted():
@@ -4260,7 +3693,7 @@ def make_handler(
                     traceback.print_exc()
                     self._json(500, {"error": str(e)})
                 return
-            if parsed.path == "/api/deploy":
+            if parsed.path in ("/api/deploy", "/api/deploy/requests"):
                 # Suite App / local Mac only. Cloud Run must not file ships.
                 # gh lives in Homebrew; toki_deploy resolves the binary.
                 if api_only or _hosted():
@@ -4271,33 +3704,8 @@ def make_handler(
                     self._json(400, err)
                     return
                 try:
-                    import toki_deploy
-
-                    f = body or {}
-                    dispatched = False
-                    # Dispatch first. If that works, the issue is paper trail only
-                    # (`- dispatched: yes` skips the issues trigger). One File
-                    # click used to start three runs; GitHub cancelled the extras
-                    # and Suite reported restaurant as failed.
-                    try:
-                        toki_deploy.dispatch_workflow(f)
-                        dispatched = True
-                    except Exception as _de:
-                        _log(f"deploy dispatch failed; issue event will ship: {_de}")
-                    payload = dict(f)
-                    payload["dispatched"] = dispatched
-                    result = toki_deploy.file_deploy_issue(payload)
-                    result["dispatched"] = dispatched
-                    try:
-                        _watch_deploy_and_notify(
-                            f.get("target") or "testing",
-                            result.get("issueNumber"),
-                            str(result.get("issueUrl") or ""),
-                            bool(f.get("dry") or f.get("dry-run")),
-                        )
-                    except Exception as _ne:
-                        _log(f"deploy notify: {_ne}")
-                    self._json(200, result)
+                    import deploy_tracker
+                    self._json(200, deploy_tracker.submit(body or {}, _notify_deployment))
                 except ValueError as e:
                     self._json(400, {"error": str(e)})
                 except Exception as e:
@@ -4365,6 +3773,32 @@ def make_handler(
             path = parsed.path
             backend = self._backend()
 
+            if path == "/api/dash/draft" and "dash" in api:
+                origin = "http://" + self.headers["Host"]
+                if (self.client_address[0] not in ("127.0.0.1", "::1")
+                        or self.headers.get("X-Toki-Dash") != "1"
+                        or self.headers.get("Origin", origin) != origin):
+                    return self._json(403, {})
+                try:
+                    data = api["draft_snapshot"](self._backend(), ITEM_MENUS)
+                except FileNotFoundError:
+                    return self._json(503, {"error": "Open Toast setup in Toki-Dash to connect."})
+                except Exception as exc:
+                    _log(f"Menu Watch draft unavailable ({type(exc).__name__})")
+                    return self._json(503, {"error": "Could not load Toast and the active workbook. Check Toast setup and the workbook, then retry."})
+                return self._json(200, data)
+
+            if path == "/api/dash/health":
+                if "monitor" not in api or api_only or _hosted():
+                    return self._json(404, {"error": "Not found"})
+                if (self.client_address[0] not in ("127.0.0.1", "::1")
+                        or self.headers.get("X-Toki-Dash") != "1"
+                        or self.headers.get("Origin") not in (None, "http://" + self.headers["Host"])):
+                    return self._json(403, {})
+                force = parse_qs(parsed.query).get("refresh") == ["1"]
+                return self._json(200, api["monitor"].snapshot(
+                    backend, api.get("key_source", "Checking"), force))
+
             if path in ("/api/dash/menu", "/api/dash/tickets") and "dash" in api:
                 if path.endswith("/tickets") and self.client_address[0] not in ("127.0.0.1", "::1"):
                     return self._json(403, {})
@@ -4399,7 +3833,9 @@ def make_handler(
                         "ok": True,
                         "sheetsApi": backend is not None,
                         "itemUpdate": True,
+                        "deploySha": os.environ.get("TOKI_DEPLOY_SHA", ""),
                         "catalogSheetId": True,
+                        "catalogValidations": True,
                         "mediaBucket": (
                             backend._media_bucket() if backend else ""
                         ),
@@ -4547,6 +3983,17 @@ def make_handler(
                     self._json(500, {"error": str(e)})
                 return
 
+            if path == "/api/deploy/requests":
+                if api_only or _hosted():
+                    return self._json(404, {"error": "not found"})
+                import deploy_tracker
+                try:
+                    key = parse_qs(parsed.query).get("id", [""])[0]
+                    self._json(200, deploy_tracker.status(key))
+                except ValueError as e:
+                    self._json(404, {"error": str(e)})
+                return
+
             if path == "/api/deploy":
                 if api_only or _hosted():
                     self._json(404, {"error": "not found"})
@@ -4685,6 +4132,8 @@ def make_handler(
                         text.encode("utf-8"),
                         "text/csv; charset=utf-8",
                     )
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
                 except BrokenPipeError:
                     # Client navigated away mid-response — not a server fault
                     return
@@ -4751,9 +4200,11 @@ def make_handler(
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 try:
                     payload = backend.validations_for_settings_row(
-                        str(gid), force=force
+                        str(gid), force=force, sheet_id=(qs.get("sheetId") or [None])[0]
                     )
                     self._json(200, payload)
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
                 except Exception as e:
                     _log(f"validations gid={gid} error: {e}")
                     traceback.print_exc()
@@ -4818,7 +4269,7 @@ def main():
     ap.add_argument(
         "--key",
         type=Path,
-        default=Path(os.environ.get("TOKI_SA_KEY", str(DEFAULT_KEY))),
+        default=None,
     )
     ap.add_argument(
         "--no-api",
@@ -4836,22 +4287,6 @@ def main():
     os.chdir(ROOT)
     api: dict = {"backend": None}
 
-    def _resolve_key(key_path: Path) -> Path:
-        if key_path.is_file():
-            return key_path
-        live_key = ROOT.parent / "TokiMenuLive" / "secrets" / "google-service-account.json"
-        if key_path == DEFAULT_KEY and not _hosted() and args.bind == "127.0.0.1" and live_key.is_file():
-            return live_key
-        sibling = (
-            Path.home()
-            / "Library/CloudStorage/Dropbox/2026/8/TokiMenu/secrets"
-            / "google-service-account.json"
-        )
-        if sibling.is_file():
-            _log(f"no key at {key_path}; using {sibling}")
-            return sibling
-        return key_path
-
     def _attach_backend() -> object | None:
         """Load the robot key and publish backend immediately.
 
@@ -4861,9 +4296,19 @@ def main():
         if args.no_api:
             _log("Sheets API disabled (--no-api)")
             return None
+        if (os.environ.get("TOKI_SA_JSON") or "").strip():
+            key_path, source = DEFAULT_KEY, "Environment secret"
+        elif _hosted():
+            # Cloud Run packages only toki_server.py. Never search Mac folders.
+            key_path = args.key or Path(os.environ.get("TOKI_SA_KEY") or DEFAULT_KEY)
+            source = "Hosted key"
+        else:
+            from toki_credentials import resolve
+            key_path, source = resolve(ROOT, args.key, allow_siblings=args.bind in ("127.0.0.1", "::1"))
+        api.update(key_source=source, key_path=key_path)
         backend = SheetsBackend(
             args.sheet_id,
-            _resolve_key(args.key),
+            key_path,
             settings_sheet_id=args.settings_sheet_id,
         )
         api["backend"] = backend
@@ -4934,6 +4379,10 @@ def main():
     )
     if not _hosted() and not args.api_only and not args.no_api:
         import toki_dash
+        import menu_watch
+        api["draft_snapshot"] = menu_watch.snapshot
+        import dash_health
+        api["monitor"] = dash_health.Monitor(_ITEM_MENUS_BY_ID["board1"]["gid"], _sheets_no_retry)
         api["dash"] = toki_dash
         api["watch"] = toki_dash.Watch()
         api["watch"].start(api, _mac_notify, args.port)

@@ -594,6 +594,7 @@
   var _proxyBase = "";
   var _proxyAt = 0;
   var _proxyCatalogSheetId = false;
+  var _proxyCatalogValidations = false;
 
   function apiUrl(path) {
     var p = path.charAt(0) === "/" ? path : "/" + path;
@@ -694,6 +695,7 @@
           if (j && j.sheetsApi) {
             _proxy = true;
             _proxyCatalogSheetId = !!j.catalogSheetId;
+            _proxyCatalogValidations = !!j.catalogValidations;
             _proxyBase =
               candidates[i].indexOf("http") === 0
                 ? candidates[i].replace(/\/api\/health$/, "")
@@ -709,6 +711,7 @@
     }
     _proxy = false;
     _proxyCatalogSheetId = false;
+    _proxyCatalogValidations = false;
     _proxyAt = Date.now();
     return false;
   }
@@ -1091,6 +1094,9 @@
         break;
       }
     }
+    if (wantId && (!match || !match.sheetId)) {
+      throw new Error("The selected workbook is unavailable. Reload the menu before editing.");
+    }
     if (!match) return overlayCatalogChrome(settings, want);
     settings.dataSource = match.name || settings.dataSource;
     settings.sourceName = match.name || settings.sourceName;
@@ -1467,11 +1473,12 @@
   async function fetchValidations(gid, force, sheetId) {
     var useProxy = await detectProxy();
     if (!useProxy) return null;
-    if (isForeignCatalog(sheetId)) return null;
+    if (isForeignCatalog(sheetId) && !_proxyCatalogValidations) return null;
     try {
       var res = await fetchWithTimeout(
         apiUrl("/api/sheets/validations") + "?gid=" +
           encodeURIComponent(String(gid)) +
+          (sheetId ? "&sheetId=" + encodeURIComponent(sheetId) : "") +
           (force ? "&force=1" : "") +
           "&t=" +
           Date.now(),
@@ -1479,6 +1486,7 @@
       );
       if (!res.ok) throw new Error("HTTP " + res.status);
       var j = await res.json();
+      if (_proxyCatalogValidations && sheetId && j.sheetId !== sheetId) return null;
       return (j && j.fields) || null;
     } catch (err) {
       console.warn("manager-sheet: validations failed", err);

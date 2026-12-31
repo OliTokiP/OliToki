@@ -269,7 +269,7 @@
     });
   }
 
-  function packGreedyByWidth(items, sepW, boxW) {
+  function packGreedyByWidth(items, sepW, boxW, keepOrder) {
     const lines = [];
     let cur = { items: [], width: 0, visualWidth: 0 };
     const limit = Math.max(1, boxW);
@@ -287,8 +287,21 @@
       cur.items.push(it);
     }
     if (cur.items.length) lines.push(cur);
-    sortPackedLinesFullestFirst(lines);
+    if (!keepOrder) sortPackedLinesFullestFirst(lines);
     return lines;
+  }
+
+  // Narrowest line width that fits the inventory in at most L contiguous
+  // lines. Score with the same measured fonts and height as balanced wrap.
+  function packInOrder(items, sepW, L) {
+    let low = Math.max(...items.map(it => it.width));
+    let high = items.reduce((sum, it) => sum + it.width + sepW, 0);
+    while (high - low > 0.5) {
+      const mid = (low + high) / 2;
+      if (packGreedyByWidth(items, sepW, mid, true).length > L) low = mid;
+      else high = mid;
+    }
+    return packGreedyByWidth(items, sepW, high, true);
   }
 
   function balanceItemsIntoLines(rawItems, opts) {
@@ -413,7 +426,11 @@
       }
     }
 
-    if (forceL) {
+    if (o.keepOrder) {
+      for (let L = 1; L <= maxLines; L++) {
+        considerPacked(packInOrder(items, sepW, L), "ordered-" + L);
+      }
+    } else if (forceL) {
       considerPacked(packLptLines(items, forceL, sepW), "lpt-" + forceL);
     } else {
       for (let L = 1; L <= maxLines; L++) {

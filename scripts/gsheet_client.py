@@ -22,7 +22,7 @@ from pathlib import Path
 
 # Project root = parent of scripts/
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_KEY = ROOT / "secrets" / "google-service-account.json"
+
 DEFAULT_SHEET_ID = "1gtTQIXzTptmDxuddR0idCuataAhH6jnoEzp8dRY9g10"
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -131,8 +131,8 @@ def main():
     p.add_argument(
         "--key",
         type=Path,
-        default=DEFAULT_KEY,
-        help=f"Service account JSON (default: {DEFAULT_KEY})",
+        default=None,
+        help="Service account file (overrides local key discovery)",
     )
     p.add_argument(
         "--sheet-id",
@@ -157,7 +157,9 @@ def main():
     sr.add_argument("json_rows", help='e.g. [["a","b"],["c","d"]]')
 
     args = p.parse_args()
-    creds, service = _load_creds(args.key)
+    from toki_credentials import resolve
+    key_path, _ = resolve(ROOT, args.key)
+    creds, service = _load_creds(key_path)
 
     if args.cmd == "whoami":
         # Fix: print email properly

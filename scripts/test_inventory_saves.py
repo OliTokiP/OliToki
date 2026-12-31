@@ -63,6 +63,18 @@ class InventorySaves(unittest.TestCase):
         self.assertEqual(result["row"], 4)
         self.assertEqual(json.loads(result["snapshot"])[1], ["B"])
 
+    def test_uncertain_append_is_not_replayed(self):
+        def timeout():
+            self.assertTrue(server._SHEETS_NO_RETRY.on)
+            raise TimeoutError()
+        self.api.append.return_value.execute.side_effect = timeout
+        before = server._workbook("fake")
+        with self.assertRaisesRegex(ValueError, "Reload"):
+            self.backend.write_item({"menu": "board1", "item": "B"})
+        self.api.append.assert_called_once()
+        self.assertFalse(server._SHEETS_NO_RETRY.on)
+        self.assertIsNot(server._workbook("fake"), before)
+
     def test_board_rejects_stale_removal(self):
         self.backend._settings_layout = lambda _: (0, 1, {})
         self.row[0] = "B"

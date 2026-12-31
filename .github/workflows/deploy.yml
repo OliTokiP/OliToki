@@ -84,20 +84,22 @@ jobs:
 
       - name: Write issue body
         if: github.event_name == 'issues'
-        run: |
-          cat > /tmp/toki-deploy-issue.md <<'EOF'
-          ${{ github.event.issue.body }}
-          EOF
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: printf '%s\n' "$ISSUE_BODY" > /tmp/toki-deploy-issue.md
 
       - name: Plan + ship git
         id: ship
+        env:
+          SOURCE_REF: ${{ inputs.source }}
+          DEPLOY_NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
           ARGS=()
           if [ "${{ github.event_name }}" = "issues" ]; then
             ARGS+=(--issue-file /tmp/toki-deploy-issue.md)
           else
-            ARGS+=(--target "${{ inputs.target }}" --source "${{ inputs.source }}" --ship "${{ inputs.ship }}" --pin "${{ inputs.pin }}" --notes "${{ inputs.notes }}")
+            ARGS+=(--target "${{ inputs.target }}" --source "$SOURCE_REF" --ship "${{ inputs.ship }}" --pin "${{ inputs.pin }}" --notes "$DEPLOY_NOTES")
             if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
             if [ "${{ inputs.confirm_restaurant }}" = "true" ]; then ARGS+=(--confirm-restaurant); fi
           fi
@@ -116,7 +118,7 @@ jobs:
           print(m.group(1) if m else "both")
           PY
           )
-          DRY=$(grep -c '"dry": true' /tmp/toki-deploy.out || true)
+          DRY=$(tail -n 1 /tmp/toki-deploy.out | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["dry"]))')
           PIN=$(python3 - <<'PY'
           import pathlib, re
           text = pathlib.Path("/tmp/toki-deploy.out").read_text()
@@ -126,6 +128,10 @@ jobs:
           )
           if [ -z "$PIN" ]; then
             if [ "$TARGET" = "restaurant" ]; then PIN=restaurant; else PIN=alpha; fi
+          fi
+          if [ "$DRY" = 0 ]; then
+            VERSION=$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("js/live-stamp.js").read_text().split("=",1)[1].strip().rstrip(";"))["hashFull"])')
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           fi
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
           echo "ship=$SHIP" >> "$GITHUB_OUTPUT"
@@ -172,7 +178,7 @@ jobs:
           service: toki-api
           region: us-central1
           source: scripts/cloud-run
-          env_vars: TOKI_API_ONLY=1,TOKI_ENV=restaurant,TOKI_FORCE_SOURCE=restaurant
+          env_vars: TOKI_DEPLOY_SHA=${{ steps.ship.outputs.version }},TOKI_API_ONLY=1,TOKI_ENV=restaurant,TOKI_FORCE_SOURCE=restaurant
           secrets: TOKI_SA_JSON=toki-sa-json:latest
           flags: --allow-unauthenticated --memory 512Mi --timeout 60 --min-instances 1 --max-instances 2
 
@@ -186,7 +192,7 @@ jobs:
           service: toki-api-testing
           region: us-central1
           source: web-context
-          env_vars: TOKI_API_ONLY=0,TOKI_ENV=testing,TOKI_FORCE_SOURCE=${{ steps.ship.outputs.pin }}
+          env_vars: TOKI_DEPLOY_SHA=${{ steps.ship.outputs.version }},TOKI_API_ONLY=0,TOKI_ENV=testing,TOKI_FORCE_SOURCE=${{ steps.ship.outputs.pin }}
           secrets: TOKI_SA_JSON=toki-sa-json:latest
           flags: --allow-unauthenticated --memory 1Gi --timeout 60 --min-instances 1 --max-instances 2 --port 8080
 

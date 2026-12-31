@@ -110,9 +110,9 @@ struct Tickets:View {
             if matches.isEmpty {error = "This ticket may have moved or been renamed."}
         }
     }
-    func reload() async {
+    func reload(kick:Bool = false) async {
         do {
-            let result = try await vaultCall(["action":"list"],as:Catalog.self)
+            let result = try await vaultCall(["action":kick ? "kickList":"syncList"],as:Catalog.self)
             if !Task.isCancelled {catalog = result; error = ""}
         } catch {self.error = error.localizedDescription}
         loading = false
@@ -188,7 +188,7 @@ struct Tickets:View {
                 Text(service.queue == nil ? "Listener offline" : service.queue?.running == true ? "Listener running" : "Listener paused").font(pop(12))
                 Spacer()
                 Button(stage == "Closed" ? "Open tickets" : "Closed"){stage = stage == "Closed" ? "All":"Closed"; query = ""}
-                Button {Task{await reload()}} label:{Image(systemName:"arrow.clockwise")}
+                Button {Task{await reload(kick:true)}} label:{Image(systemName:"arrow.clockwise")}.help("Refresh and recover interrupted tickets")
             }
         }.padding(20)
         .task(id:alerts.destination) {await openAlert()}
@@ -201,7 +201,8 @@ struct Tickets:View {
         .task {
             while !Task.isCancelled {
                 if !creating && selected == nil {await reload()}
-                try? await Task.sleep(for:.seconds(30))
+                let active = catalog.rows.contains { ["In queue","In progress","Stalled"].contains($0.stage) }
+                try? await Task.sleep(for:.seconds(active ? 5 : 30))
             }
         }
     }
@@ -231,6 +232,46 @@ struct TicketEditor:View {
     @State var busy = false
     var creating:Bool {card == nil && record == nil}
     var dirty:Bool { model != (record?.model ?? "Codex") || text != (record?.original ?? "") || !files.isEmpty || (creating && !(title+why+reminder).isEmpty) }
+    @EnvironmentObject var alerts:TicketAlerts
+    @State private var syncError = ""
+
+    func display(_ updated:Record) {
+        record = updated
+        model = updated.model
+        text = updated.original
+        reading = !updated.draft && !(updated.history.first?.display.isEmpty ?? true)
+        files = []
+        syncError = ""
+    }
+
+    func followListener() async {
+        while !Task.isCancelled {
+            guard let old = record else {return}
+            if alerts.destination == old.ticket.stem { alerts.destination = nil }
+            if !busy && confirm.isEmpty && (old.locked || ["In queue","In progress","Stalled"].contains(old.ticket.stage)) {
+                do {
+                    let next = try await vaultCall(["action":"sync","id":old.ticket.id],as:Record.self)
+                    guard !Task.isCancelled else {return}
+                    if !busy && confirm.isEmpty && record?.revision == old.revision {
+                        syncError = ""
+                        if next.revision != old.revision || next.ticket.stage != old.ticket.stage || next.locked != old.locked {
+                            if dirty {
+                                syncError = "Listener updated this ticket. Copy your edits before reloading."
+                            } else {
+                                display(next)
+                                if next.editable && next.ticket.stage == "Ready for review" {
+                                    notice = "Pass \(next.slot) is ready for your feedback."
+                                } else {notice = ""}
+                            }
+                        }
+                    }
+                } catch {
+                    if !Task.isCancelled {syncError = "Couldn’t refresh this ticket. Retrying…"}
+                }
+            }
+            try? await Task.sleep(for:.seconds(4))
+        }
+    }
     func perform(_ action:String) async {
         guard !busy else {return}
         busy = true; error = ""; notice = ""
@@ -238,7 +279,7 @@ struct TicketEditor:View {
         var req:[String:Any] = ["action":action,"id":record?.ticket.id ?? card?.id ?? "",
             "revision":record?.revision ?? "","files":files.map(\.path)]
         if model != (record?.model ?? "") {req["model"] = model}
-        if action == "create" {
+        if action == "create" || action == "createQueue" {
             req.merge(["type":kind,"title":title,"surface":surface,"why":why,"report":text,"scope":Array(scope.subtracting([surface])),"reminder":reminder]) {_,v in v}
         } else if record?.draft == true { req["report"] = text }
         else {req["feedback"] = text}
@@ -248,12 +289,9 @@ struct TicketEditor:View {
                 dismiss()
             } else {
                 let updated = try await vaultCall(req,as:Record.self)
-                record = updated
-                model = updated.model
-                text = updated.original
-                reading = !updated.draft && !(updated.history.first?.display.isEmpty ?? true)
-                files = []
-                if action != "open" {notice = action == "queue" ? "Queued" : "Saved"}
+                display(updated)
+                if action == "kick" {notice = updated.ticket.stage == "In queue" ? "Queued for Listener" : "Refreshed"}
+                else if action != "open" {notice = ["queue","createQueue","includeAndQueue"].contains(action) ? "Queued" : "Saved"}
             }
         } catch {self.error = error.localizedDescription}
     }
@@ -300,6 +338,7 @@ struct TicketEditor:View {
             Button(d.ticket.included ? "Remove from Listener" : "Include in Listener"){confirm = "include"}
                 .disabled(d.locked || dirty)
         }
+        if !d.ticket.closed { ListenerChat(ticket:d.ticket).id(d.ticket.id) }
         if !d.draft || !d.editable {section(d.ticket.type == "Bug" ? "Report":"Request",d.report)}
         section("Why",d.why)
         if !d.reminder.isEmpty {DisclosureGroup("Reminder"){section("",d.reminder)}}
@@ -369,7 +408,9 @@ struct TicketEditor:View {
     var controls:some View {
         HStack {
             if creating {
-                Button("Create Draft"){run("create")}.buttonStyle(Primary()).disabled(title.isEmpty || text.isEmpty)
+                Button("Create Draft"){run("create")}.disabled(title.isEmpty || text.isEmpty)
+                Spacer()
+                Button("Save & Queue"){confirm = "createQueue"}.buttonStyle(.borderedProminent).disabled(title.isEmpty || text.isEmpty)
             } else if let d = record {
                 if d.ticket.closed { Button("Reopen"){confirm = "reopen"} }
                 else if !d.locked {
@@ -377,7 +418,7 @@ struct TicketEditor:View {
                     Spacer()
                     if d.editable {
                         Button("Save"){run("save")}.keyboardShortcut("s",modifiers:.command)
-                        if d.ticket.included {Button("Save & Queue"){confirm = "queue"}.buttonStyle(.borderedProminent)}
+                        Button("Save & Queue"){confirm = d.ticket.included ? "queue" : "includeAndQueue"}.buttonStyle(.borderedProminent)
                     }
                 }
             }
@@ -390,7 +431,7 @@ struct TicketEditor:View {
                 Spacer()
                 Text(creating ? "New Ticket":"Ticket").font(pop(16,"Bold"))
                 Spacer()
-                if !creating {Button {if dirty {confirm = "reload"} else {run("open")}} label:{Image(systemName:"arrow.clockwise")}}
+                if !creating {Button {if dirty {confirm = "reload"} else {run("kick")}} label:{Image(systemName:"arrow.clockwise")}.help("Refresh and recover this ticket")}
             }.buttonStyle(.plain).padding(18).background(manager.palette.ink).foregroundStyle(manager.palette.paper)
             ScrollViewReader { reader in
                 if let d = record, d.editable && !d.draft {
@@ -412,10 +453,15 @@ struct TicketEditor:View {
             Divider()
             if busy {ProgressView().controlSize(.small)}
             if !error.isEmpty {Text(error).foregroundStyle(.red).padding(8)}
+            if !syncError.isEmpty {Text(syncError).font(pop(12)).padding(6)}
             if !notice.isEmpty && !dirty {Text(notice).foregroundStyle(.secondary)}
             controls.padding(16)
         }.frame(width:440,height:640).font(pop(14)).background(manager.palette.paper).foregroundStyle(manager.palette.ink).tint(manager.palette.accent).preferredColorScheme(.light)
         .disabled(busy).interactiveDismissDisabled(dirty || busy).quickLookPreview($preview)
+        .task(id:record?.ticket.id) {await followListener()}
+        .onChange(of:alerts.destination) { _,stem in
+            if let stem, stem == record?.ticket.stem {alerts.destination = nil}
+        }
         .task {if card != nil && record == nil {await perform("open")}}
         .alert(prompt,isPresented:Binding(get:{!confirm.isEmpty},set:{_ in })) {
             Button("Cancel",role:.cancel){confirm = ""}
@@ -423,17 +469,109 @@ struct TicketEditor:View {
                 let action = confirm
                 confirm = ""
                 if action == "discard" {dismiss()}
-                else {run(action == "reload" ? "open":action)}
+                else {run(action == "reload" ? "kick":action)}
             }
         }
     }
     var prompt:String {
         switch confirm {
         case "discard","reload":return "Discard unsaved edits?"
+        case "createQueue","includeAndQueue":return "Save this ticket, include it in Listener and queue it for work?"
         case "queue":return "Save and queue this ticket for Listener?"
         case "close":return "Close this ticket and end its Listener session?"
         case "reopen":return "Reopen this ticket?"
         default:return record?.ticket.included == true ? "Remove this ticket from Listener?" : "Include this ticket in Listener?"
+        }
+    }
+}
+
+private struct ListenerChat:View {
+    struct Readout:Decodable {
+        let live:Bool
+        let output:String
+        let revision, need:String?
+    }
+    @EnvironmentObject var manager:ManagerStore
+    let ticket:Card
+    @State private var expanded:Bool
+    @State private var feed:Readout?
+    @State private var message = ""
+    @State private var problem = ""
+    @State private var sending = false
+
+    init(ticket:Card) {
+        self.ticket = ticket
+        _expanded = State(initialValue:ticket.stage == "In progress")
+    }
+
+    private var status:String {
+        guard let feed else {return "Connecting…"}
+        if !feed.live {return "Offline"}
+        if feed.need == "Permission needed" {return "Approve in Terminal"}
+        return feed.revision == nil ? "Read only" : "Live"
+    }
+
+    private func send() {
+        guard status == "Live", let revision = feed?.revision, !sending,
+              !message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return}
+        sending = true
+        problem = ""
+        Task {
+            defer {sending = false}
+            do {
+                _ = try await vaultCall(["action":"reply","id":ticket.id,"terminalRevision":revision,"message":message],as:Done.self)
+                message = ""
+            } catch {problem = error.localizedDescription}
+        }
+    }
+
+    var body:some View {
+        let palette = manager.palette
+        DisclosureGroup(isExpanded:$expanded) {
+            VStack(spacing:9) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(feed?.output ?? "Waiting for Listener…")
+                            .font(.system(size:12,design:.monospaced)).textSelection(.enabled)
+                            .frame(maxWidth:.infinity,alignment:.leading).padding(10)
+                        Color.clear.frame(height:1).id("tail")
+                    }.frame(height:160).background(palette.paper.opacity(0.09),in:RoundedRectangle(cornerRadius:12))
+                    .onChange(of:feed?.output,initial:true) {proxy.scrollTo("tail",anchor:.bottom)}
+                }
+                if !problem.isEmpty {Text(problem).font(pop(12))}
+                HStack {
+                    TextField("Message Listener…",text:$message).textFieldStyle(.plain)
+                        .onSubmit {send()}.disabled(sending || status != "Live")
+                    Button("Send",action:send).buttonStyle(.plain).font(pop(12,"Bold"))
+                        .padding(.horizontal,14).padding(.vertical,6)
+                        .foregroundStyle(palette.onAccent).background(palette.accent,in:Capsule())
+                        .disabled(sending || status != "Live" || message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                }.padding(6).padding(.leading,8).foregroundStyle(palette.ink).background(palette.paper,in:Capsule())
+            }.padding(.top,6)
+        } label:{
+            HStack {
+                Label("Listener chat",systemImage:"bubble.left.and.text.bubble.right.fill").font(pop(14,"Bold"))
+                Spacer()
+                if expanded {
+                    Circle().fill(feed?.live == true ? palette.accent : palette.paper.opacity(0.4)).frame(width:7,height:7)
+                    Text(status).font(pop(11,"SemiBold"))
+                }
+            }
+        }.padding(12).foregroundStyle(palette.paper).tint(palette.paper)
+        .background(palette.ink,in:RoundedRectangle(cornerRadius:18))
+        .task(id:expanded) {
+            guard expanded else {feed = nil; return}
+            while !Task.isCancelled {
+                do {
+                    let next = try await vaultCall(["action":"readout","id":ticket.id],as:Readout.self)
+                    guard !Task.isCancelled else {return}
+                    feed = next
+                } catch {
+                    guard !Task.isCancelled else {return}
+                    feed = Readout(live:false,output:error.localizedDescription,revision:nil,need:nil)
+                }
+                try? await Task.sleep(for:.seconds(2))
+            }
         }
     }
 }

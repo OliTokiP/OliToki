@@ -1,0 +1,36 @@
+--- listener.py
++++ listener.py
+@@ -1979,7 +1979,13 @@
+         return False
+     if background_run(stem) and parse_stage(parse_frontmatter(text), text) == STAGE_PROGRESS:
+         want = read_ticket_want(stem)
+-        if background_status(stem) != 0 or not want or not pass_has_work(text, want):
++        code = background_status(stem)
++        if code is None or not want or not pass_has_work(text, want):
++            return False
++        # A quota exit can follow the requested Pass. Match handle_background_run.
++        if code and not credit_exit_for_ticket(path, stem):
++            return False
++        if code and ticket_session_live(stem):
+             return False
+     return ticket_body_quiet(stem, path, text)
+ 
+@@ -6078,6 +6084,18 @@
+         r"usage_limit_reached|insufficient_quota|(?:hit|reached|exceeded) (?:your |the )?(?:chatgpt )?usage limit"
+         r"|usage limit (?:reached|exceeded)|out of credits|insufficient credits|exceeded your current quota",
+         flat))
++
++
++def credit_exit_for_ticket(path, stem):
++    folder = ticket_dir(stem)
++    try:
++        started = (folder / "started").stat().st_mtime
++        signal = folder / "credit-error"
++        return (is_codex_session(stem) and signal.stat().st_size > 0
++                and started <= signal.stat().st_mtime <= (folder / "grok.exit").stat().st_mtime
++                and f"Ticket file (absolute): {path}" in (folder / "prompt.md").read_text().splitlines())
++    except OSError:
++        return False
+ 
+ 
+ def hold_codex(ticket, screen):

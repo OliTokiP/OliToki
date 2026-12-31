@@ -1,10 +1,10 @@
 # Deployer
 
-**Last updated:** 2026-08-23 00:20
+**Last updated** 2026-12-21
 
 Phone hub: [`suite.html`](../suite.html) — Suite, Deployer, Tickets, Menu Manager, boards.
 
-**Health** on Suite: Restaurant TVs vs last restaurant ship vs `main`, Testing vs `main`, plus a grid for network, load, swap, Grok agents, open / leftover sockets, Sheets, and how many `toki_server` processes are up. Mac meters need the laptop API (`/api/sys`). Local Suite also has **Restart local server** — in-page confirm, then it POSTs `/api/sys/restart` so this Mac bounces `toki_server` and **Suite** pings Notification Center when it is back (Suite icon, not Script Editor). That does not touch Cloud Run or the TVs. The button stays off on Pages / Testing. Deployer uses the same TV verdict. Filing a ship from this Mac also pings Suite — once when the GitHub issue is filed, again when Actions finishes. Those banners are posted by Suite.app (never Script Editor / osascript).
+**Health** on Suite: Restaurant TVs vs last restaurant ship vs `main`, Testing vs `main`, plus a grid for network, load, swap, Grok agents, open / leftover sockets, Sheets, and how many `toki_server` processes are up. Mac meters need the laptop API (`/api/sys`). Local Suite also has **Restart local server** — in-page confirm, then it POSTs `/api/sys/restart` so this Mac bounces `toki_server` and **Suite** pings Notification Center when it is back (Suite icon, not Script Editor). That does not touch Cloud Run or the TVs. The button stays off on Pages / Testing. Deployer uses the same TV verdict. Filing a ship from this Mac also pings Suite — once when GitHub confirms a run, again when the result is available. Those banners are posted by Suite.app (never Script Editor / osascript).
 
 **Open a copy** is one matrix: Hub (Suite, Deployer, Tickets, Menu Manager, Brightness) then Boards. Columns are **Local** (this Mac), **Test** (beta / Alpha sheet), **TVs** (Restaurant / GitHub Pages). Boards are not listed twice. The column you are on is marked. Brightness is Mac-only.
 
@@ -31,13 +31,21 @@ GitHub Pages **must** publish from `restaurant`, not `main`. Otherwise every Lis
 ## How to ship
 
 1. Open [`deploy.html`](https://olitokip.github.io/OliToki/deploy.html) (or local `/deploy.html`).
-2. Pick **Testing** (default) or **Restaurant**.
-3. File the issue. You must be signed into GitHub as someone with repo write access. From this Mac, File starts **one** Actions run (workflow_dispatch). The GitHub issue is the paper trail; it does not start a second ship. From Live without the Mac, submitting the issue is the ship.
-4. Actions **publishes** the source onto that branch (no merge), writes `js/env.js`, and deploys Cloud Run when `TOKI_GCP_SA` is set. Suite pings when that run **succeeds**. A cancelled duplicate is not a dining-room failure.
+2. Choose **Testing** or **Restaurant**. The web form opens on Restaurant. The Mac app starts on Testing with Dry run enabled. Review the source, destination and workbook. Check the dining room box yourself for Restaurant.
+3. On this Mac, submit once. The local server resolves the source to a GitHub commit and starts one workflow on main. The issue records that request. An issue failure leaves tracking active. From the hosted page without the Mac, the manual GitHub issue is still the trigger.
+4. Follow **Preparing**, **Submitted**, **Deploying**, **Verifying** and **Complete**. A dry run checks the plan without publishing. A real deployment checks the selected website stamp and/or API version against the source commit. This does not inspect the physical TVs.
 
-Restaurant requires the dining-room checkbox. Dry run comments the plan only.
+### If a deployment stops
 
-Promote: check **Promote testing → restaurant** when Alpha-tested code is ready for TVs.
+- **Not submitted** means GitHub could not resolve the source. Check the branch and sign-in, then retry.
+- **Stopped** means the run failed or was cancelled. Inspect the linked run for partial changes first.
+- **Unconfirmed** means the run or published version could not be verified. Check Actions and the live destination before resubmitting. The server never automatically files another deployment after a timeout.
+
+Suite and Dash share request records in `~/.toki-dash/deployments.sqlite3` on this Mac. The two apps reuse an identical pending request. If the local server exits during tracking, the GitHub run continues independently. An interrupted record becomes unconfirmed after three minutes without updates.
+
+API verification needs the updated workflow on main and an API build that returns `deploySha` from `/api/health`. Older versions appear unconfirmed. Deploying to a work branch alone does not update the workflow used by the Mac.
+
+To promote the tested version, choose **Promote testing → restaurant**.
 
 ## Data Source
 

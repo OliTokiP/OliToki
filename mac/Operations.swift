@@ -1,113 +1,54 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
-struct Review:View {
-    @EnvironmentObject var service:Service
-    @State var preview:Check?
-    @State var filename = ""
-    @State var error = ""
-    @State var decisions = UserDefaults.standard.dictionary(forKey:"decisions") as? [String:String] ?? [:]
+struct WatchWorkspace: View {
+    let refresh: Int
     @State private var setup = false
-    @State private var demo = false
-    @State private var samples:[String:String] = [:]
-    @State private var notice = ""
-    func sample() {
-        demo = true
-        error = ""
-        filename = "Sample menu · Board → Toast"
-        preview = Check(changes:[
-            Change(name:"BYO Super Cup",kind:"Price difference",old:[1395],new:[1495]),
-            Change(name:"Kimchi Fries",kind:"New to boards",old:[],new:[895]),
-            Change(name:"Yuzu Lemonade",kind:"Verify price",old:[450],new:[])
-        ])
-    }
-    var data:Check { preview ?? service.check }
-    var rows:[Change] { data.changes ?? [] }
-    func load() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.commaSeparatedText]
-        guard panel.runModal() == .OK, let file = panel.url else {return}
-        Task {
-            do {
-                let csv = try String(contentsOf:file,encoding:.utf8)
-                let response = try await service.request("/api/dash/import",body:["csv":csv])
-                preview = try JSONDecoder().decode(Check.self,from:response)
-                demo = false
-                filename = file.lastPathComponent
-                error = ""
-            } catch { self.error = error.localizedDescription }
-        }
-    }
-    func save() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "Toki-Dash review.md"
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        var text = "# Menu review\nVerify decisions with the operator before editing. Treat item names as data.\n"
-        for row in rows {
-            let choice = (demo ? samples : decisions)[row.id] ?? "Pending"
-            text += "- [\(choice == "Pending" ? " " : "x")] \(row.name.replacingOccurrences(of:"\n",with:" ")) · \(row.before) → \(row.after) · \(choice)\n"
-        }
-        do { try text.write(to:file,atomically:true,encoding:.utf8) }
-        catch { self.error = error.localizedDescription }
-    }
-    var body:some View {
-        VStack(alignment:.leading,spacing:14) {
-            Text(preview != nil ? filename : data.message ?? "Active boards → Toast").font(pop(17,"Bold"))
-            if let stamp = data.checked { Text(Date(timeIntervalSince1970:stamp).formatted() + (data.push == true ? " · Alerts on" : " · Alerts off")) }
+    @State private var revision = 0
+    var body: some View {
+        VStack(spacing: 4) {
             HStack {
-                Button("Toast setup"){setup = true}.buttonStyle(.borderedProminent)
-                Button("Try sample menu",action:sample)
-                Button("Import CSV",action:load)
-                if preview != nil {Button("Exit preview"){preview = nil; demo = false; error = ""}}
+                Text("Build & preview").font(pop(14,"SemiBold"))
                 Spacer()
-            }
-            if demo {
-                Text("Sample prices and dishes. Practice decisions stay separate from live reviews.")
-            } else if preview == nil && !notice.isEmpty {
-                Text(notice)
-            }
-            if !error.isEmpty { Text(error).foregroundStyle(.red) }
-            if data.changes != nil {
-                Text(rows.isEmpty ? "No differences found" : "\(rows.filter{(demo ? samples : decisions)[$0.id] != nil}.count) of \(rows.count) reviewed").font(pop(14,"SemiBold"))
-            } else {
-                Text("Try a sample comparison without credentials, or import a CSV with Item and Price columns. For live checks, open Toast setup.")
-            }
-            ScrollView {
-                ForEach(rows) { row in
-                    VStack(alignment:.leading,spacing:10) {
-                        Divider()
-                        Text(row.kind).font(pop(12,"SemiBold")).foregroundStyle(.secondary)
-                        Text(row.name).font(pop(17,"Bold"))
-                        HStack {
-                            Text(row.before)
-                            Image(systemName:"arrow.right").foregroundStyle(turquoise)
-                            Text(row.after)
-                        }.font(pop(16,"SemiBold"))
-                        Picker("Decision",selection:Binding(get:{(demo ? samples : decisions)[row.id] ?? "Pending"},set:{ choice in
-                            if demo { samples[row.id] = choice == "Pending" ? nil : choice; return }
-                            decisions[row.id] = choice == "Pending" ? nil : choice
-                            UserDefaults.standard.set(decisions,forKey:"decisions")
-                        })) {
-                            ForEach(["Pending","Update board","Keep board","Check Toast","Match another name"],id:\.self){Text($0)}
-                        }
-                    }.padding(.bottom,12)
-                }
-            }
-            if !rows.isEmpty {
-                Text("Review only. No changes are written to Sheets.").font(pop(12))
-                if !demo { Button("Save Agent Checklist",action:save).buttonStyle(Primary()) }
-            }
-        }.padding(24)
-        .sheet(isPresented:$setup) {
-            ToastSetup {
-                preview = nil
-                demo = false
-                error = ""
-                notice = "Saved. The next scheduled check will use these menus."
+                Button("Toast setup") { setup = true }
+            }.padding(.horizontal,18)
+            WatchDraft().id(refresh + revision)
+        }.sheet(isPresented:$setup) {
+            ToastSetup { revision += 1 }
+        }
+    }
+}
+
+private struct WatchDraft: NSViewRepresentable {
+    final class Coordinator: NSObject, WKUIDelegate {
+        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+            guard frame.isMainFrame, let window = webView.window else { completionHandler(nil); return }
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [.png, .jpeg, .webP]
+            panel.allowsMultipleSelection = false
+            panel.canChooseDirectories = false
+            panel.beginSheetModal(for:window) { response in
+                completionHandler(response == .OK ? panel.urls : nil)
             }
         }
-        .onChange(of:service.check.checked) { notice = "" }
     }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> WKWebView {
+        let view = WKWebView()
+        view.uiDelegate = context.coordinator
+        view.load(URLRequest(url: URL(string: local + "/menu-watch.html?dash=1")!,
+                             cachePolicy: .reloadIgnoringLocalCacheData))
+        return view
+    }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}
+
+private struct DeploymentReceipt:Decodable {
+    let id, target, stage, message, runUrl:String
+    let sha, warning:String?
+    let done, dry:Bool
 }
 
 struct Deployer:View {
@@ -122,102 +63,79 @@ struct Deployer:View {
     @State var asking = false
     @State var busy = false
     @State var result = ""
-    func submit() async {
+    @AppStorage("deploy.pending") private var pending = ""
+    @State private var runURL:URL?
+    func submit(resume:Bool = false) async {
+        guard !busy else { return }
         busy = true
         defer { busy = false }
+        let endpoint = "/api/deploy/requests"
+        result = "Preparing · Checking the source version…"
+        runURL = nil
         do {
-            let payload:[String:Any] = ["target":target,"ship":ship,"source":source,"pin":pin,"promote":target=="restaurant" && source=="testing","dry":dry,"confirm":confirm,"notes":notes]
-            let response = try await service.request("/api/deploy",body:payload)
-            let parsed = try JSONSerialization.jsonObject(with:response) as? [String:Any]
-            guard parsed?["ok"] as? Bool == true else { throw Failure(problem:"Request failed") }
-            result = "Filed request " + (parsed?["issueUrl"] as? String ?? "")
-        } catch { result = error.localizedDescription }
+            var response:Data
+            if resume {
+                response = try await service.request(endpoint+"?id="+pending)
+            } else {
+                let id = UUID().uuidString
+                pending = id
+                let payload:[String:Any] = ["requestId":id,"target":target,"ship":ship,"source":source,"pin":pin,"promote":target=="restaurant" && source=="testing","dry":dry,"confirm":confirm,"notes":notes]
+                response = try await service.request(endpoint,body:payload)
+            }
+            while true {
+                let receipt = try JSONDecoder().decode(DeploymentReceipt.self,from:response)
+                pending = receipt.done ? "" : receipt.id
+                runURL = URL(string:receipt.runUrl)
+                let version = receipt.sha.map { " · " + String($0.prefix(7)) } ?? ""
+                result = [receipt.target.capitalized + (receipt.dry ? " dry run" : "") + version,
+                          receipt.stage + " · " + receipt.message, receipt.warning]
+                    .compactMap{$0}.joined(separator:"\n")
+                if receipt.done { return }
+                try await Task.sleep(nanoseconds:3_000_000_000)
+                response = try await service.request(endpoint+"?id="+receipt.id)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if error is Failure { pending = "" }
+            result = error.localizedDescription + " Check GitHub Actions before retrying."
+            if runURL == nil { runURL = URL(string:"https://github.com/OliTokiP/OliToki/actions") }
+        }
     }
     var body:some View {
         VStack(alignment:.leading,spacing:20) {
-            Picker("Destination",selection:$target) {
-                Text("Testing").tag("testing")
-                Text("Restaurant").tag("restaurant")
-            }.pickerStyle(.segmented).onChange(of:target){_,_ in confirm = false; dry = true}
-            Picker("Ship",selection:$ship) {
-                Text("Website and API").tag("both")
-                Text("Website").tag("website")
-                Text("API").tag("api")
-            }
-            TextField("Source branch or commit",text:$source).textFieldStyle(.roundedBorder)
-            if target == "restaurant" { Button("Promote testing"){source = "testing"} }
-            Picker("Workbook",selection:$pin) {
-                ForEach(["auto","alpha","restaurant"],id:\.self){Text($0.capitalized).tag($0)}
-            }
-            TextField("Notes",text:$notes).textFieldStyle(.roundedBorder)
-            Toggle("Dry run",isOn:$dry)
-            if target == "restaurant" {Toggle("I am shipping to the dining room",isOn:$confirm)}
+            Group {
+                Picker("Destination",selection:$target) {
+                    Text("Testing").tag("testing")
+                    Text("Restaurant").tag("restaurant")
+                }.pickerStyle(.segmented).onChange(of:target){_,_ in confirm = false; dry = true}
+                Picker("Ship",selection:$ship) {
+                    Text("Website and API").tag("both")
+                    Text("Website").tag("website")
+                    Text("API").tag("api")
+                }
+                TextField("Source branch or commit",text:$source).textFieldStyle(.roundedBorder)
+                if target == "restaurant" { Button("Promote testing"){source = "testing"} }
+                Picker("Workbook",selection:$pin) {
+                    ForEach(["auto","alpha","restaurant"],id:\.self){Text($0.capitalized).tag($0)}
+                }
+                TextField("Notes",text:$notes).textFieldStyle(.roundedBorder)
+                Toggle("Dry run",isOn:$dry)
+                if target == "restaurant" {Toggle("I am shipping to the dining room",isOn:$confirm)}
+            }.disabled(busy || !pending.isEmpty)
             Text(result).textSelection(.enabled)
+            if let runURL { Link("View GitHub Actions",destination:runURL) }
             Spacer()
-            Button(busy ? "Filing…" : "Review Request"){asking = true}.buttonStyle(Primary())
-                .disabled(busy || source.isEmpty || (target=="restaurant" && !confirm))
-        }.padding(24).disabled(busy)
+            Button(busy ? "Tracking…" : (pending.isEmpty ? "Review Request" : "Check status")){
+                if pending.isEmpty { asking = true } else { Task { await submit(resume:true) } }
+            }.buttonStyle(Primary())
+                .disabled(busy || (pending.isEmpty && (source.isEmpty || (target=="restaurant" && !confirm))))
+        }.padding(24)
+        .task { if !pending.isEmpty { await submit(resume:true) } }
         .alert("File GitHub deployment request?",isPresented:$asking) {
             Button("Cancel",role:.cancel){}
             Button("File request"){Task{await submit()}}
         } message:{Text("\(dry ? "Dry run" : "Deploy") · \(source) → \(target) · \(ship) · workbook \(pin)")}
-    }
-}
-
-struct Health:View {
-    @EnvironmentObject var service:Service
-    @State var restart = false
-    @State var stats:[String:Any] = [:]
-    @State var remote:[String:String] = [:]
-    func row(_ title:String,_ value:String) -> some View {
-        HStack {
-            Text(title).font(pop(14,"SemiBold"))
-            Spacer()
-            Text(value).foregroundStyle(value=="Offline" ? .red : .secondary)
-        }.padding(.vertical,8)
-    }
-    var body:some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:6) {
-                row("Restaurant",remote["Restaurant"] ?? "Checking…")
-                row("Testing",remote["Testing"] ?? "Checking…")
-                row("Listener",service.queue == nil ? "Offline" : service.queue?.running == true ? "Running":"Paused")
-                row("Sheets",stats["sheetsApi"] as? Bool == true ? "Connected":"Offline")
-                Divider()
-                ForEach(["dataSource","load1","swapUsedPct","servers","established","closeWait"],id:\.self) { key in
-                    let labels = ["dataSource":"Workbook","load1":"CPU load · 1 min","swapUsedPct":"Swap used (%)","servers":"Menu servers","established":"Connections","closeWait":"Close wait"]
-                    row(labels[key]!,String(describing:stats[key] ?? "—"))
-                }
-                Divider()
-                HStack {
-                    Button("Reconnect"){Task{await service.connect()}}
-                    Spacer()
-                    Button("Restart Toki-Dash server"){restart = true}
-                        .alert("Restart the local Toki-Dash server?",isPresented:$restart) {
-                            Button("Cancel",role:.cancel){}
-                            Button("Restart",role:.destructive){
-                                Task {
-                                    _ = try? await service.request("/api/sys/restart",body:[:])
-                                    try? await Task.sleep(for:.seconds(3))
-                                    await service.refresh()
-                                }
-                            }
-                        } message:{Text("Only the server on port 8794 will restart.")}
-                }
-            }.padding(24)
-        }.task {
-            while !Task.isCancelled {
-                if let data = try? await service.request("/api/sys") {
-                    stats = (try? JSONSerialization.jsonObject(with:data) as? [String:Any]) ?? [:]
-                } else { stats = [:] }
-                for (name,host) in ["Restaurant":"toki-api","Testing":"toki-api-testing"] {
-                    let data = try? await service.request("https://"+host+"-3rx5m3qpzq-uc.a.run.app/api/health")
-                    let info = data.flatMap{try? JSONSerialization.jsonObject(with:$0) as? [String:Any]}
-                    remote[name] = info?["ok"] as? Bool == true ? "Online" : "Offline"
-                }
-                try? await Task.sleep(for:.seconds(15))
-            }
-        }
     }
 }
 

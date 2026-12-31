@@ -30,6 +30,49 @@ class TicketFlow(unittest.TestCase):
         return bridge.handle(dict(action=action,id=self.doc["ticket"]["id"],
                                   revision=self.doc["revision"],**extra))
 
+    def test_menu_watch_surface(self):
+        self.assertIn("Menu Watch", bridge.handle({"action":"list"})["surfaces"])
+        for kind in ("ticket", "feature"):
+            data = bridge.handle(dict(action="create", surface="Menu Watch", title="Draft "+kind,
+                                      report="Check preview", type=kind, scope=["Menu Manager"]))
+            self.assertEqual(data["ticket"]["surface"], "Menu Watch")
+            self.assertFalse(data["ticket"]["included"])
+            self.assertEqual(data["ticket"]["scope"], ["Menu Manager"])
+
+    def test_background_reconnect(self):
+        path = self.root / self.doc["ticket"]["id"]
+        folder = self.root / "state/tickets" / bridge.vault.ticket_slug(path.stem)
+        folder.mkdir(parents=True, exist_ok=True)
+        prompt = f"Ticket file (absolute): {path}"
+        (folder / "prompt.md").write_text(prompt)
+        (folder / "started").write_text("1797872273")
+        day = self.root / bridge.datetime.fromtimestamp(1797872273).strftime("%Y/%m/%d")
+        day.mkdir(parents=True)
+        def message(role, text, phase=None):
+            return dict(type="response_item", payload=dict(type="message", role=role, phase=phase,
+                        content=[dict(type="output_text", text=text)]))
+        rows = [dict(payload=dict(source="exec", timestamp="2026-12-21T16:57:54Z")),
+                message("user", prompt), message("developer", "ignored"),
+                message("assistant", "Working", "commentary")]
+        (day / "rollout-test.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows)+"{")
+        self.assertEqual(bridge.background_messages(path, self.root), ["Working"])
+        (folder / "prompt.md").write_text(prompt+"\nNew pass")
+        self.assertEqual(bridge.background_messages(path, self.root), [])
+
+    def test_listener_chat(self):
+        data = dict(session=True, lines=["Working"])
+        with patch.object(bridge.vault, "terminal_readout", return_value=data):
+            self.assertIsNone(self.change("readout")["revision"])
+            data["terminal"] = dict(screen="Question", revision="r1")
+            self.assertEqual(self.change("readout")["output"], "Question")
+        with patch.object(bridge.vault, "terminal_input", return_value="ok") as send:
+            self.change("reply", message="Hello", terminalRevision="r1")
+            send.assert_called_once_with(dict(stem=self.doc["ticket"]["stem"], key="Send",
+                                              prompt="Hello", revision="r1"))
+            send.return_value = "Terminal changed"
+            with self.assertRaisesRegex(ValueError, "Terminal changed"):
+                self.change("reply", message="Hello", terminalRevision="r1")
+
     def test_close_output(self):
         req = dict(action="close",id=self.doc["ticket"]["id"],revision=self.doc["revision"])
         with patch.object(bridge.vault,"log",print), patch("sys.stdin",io.StringIO(json.dumps(req))), \
@@ -70,6 +113,16 @@ class TicketFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.change("save", model="Codex-invalid")
 
+    def test_explicit_queue(self):
+        created = bridge.handle(dict(action="createQueue", title="Queue now", report="Example",
+                                     surface="Menu Manager", type="ticket", model="Codex-high"))
+        edited = self.change("includeAndQueue", report="Changed", model="Codex-high")
+        self.assertEqual(edited["report"], "Changed")
+        for doc in (created, edited):
+            self.assertTrue(doc["ticket"]["included"])
+            self.assertEqual(doc["ticket"]["stage"], "In queue")
+            self.assertEqual(doc["model"], "Codex-high")
+
     def test_draft(self):
         self.assertFalse(self.doc["ticket"]["included"])
         self.assertEqual(self.doc["ticket"]["stage"], "Draft")
@@ -83,6 +136,59 @@ class TicketFlow(unittest.TestCase):
         self.assertTrue(self.doc["ticket"]["included"])
         self.doc = self.change("queue",report="Two")
         self.assertEqual(self.doc["ticket"]["stage"],"In queue")
+
+    def test_kick(self):
+        v = bridge.vault
+        self.doc = self.change("includeAndQueue", report="Keep this")
+        path = self.root / self.doc["ticket"]["id"]
+        v.set_ticket_stage(path, v.STAGE_PROGRESS)
+        folder = v.ticket_dir(path.stem)
+        for name, value in {"background":"", "provider":"codex", "started":"100",
+                            "want.json":'{"pass":1}', "prompt.md":f"Ticket file (absolute): {path}",
+                            "credit-error":"2", "grok.exit":"1"}.items():
+            (folder/name).write_text(value)
+            bridge.os.utime(folder/name, (100,100))
+        with patch.object(v,"ticket_session_live",return_value=True) as live, patch.object(
+                v,"HARVEST_QUIET_SEC",0), patch.object(v,"notify_ready_from_path") as notify:
+            self.assertTrue(self.change("kick")["locked"])
+            live.return_value = False
+            self.assertTrue(self.change("sync")["locked"])
+            bridge.handle({"action":"kickList"})
+            self.assertEqual(self.change("kick")["ticket"]["stage"], "In queue")
+            v.set_ticket_stage(path, v.STAGE_PROGRESS)
+            path.write_text(path.read_text().split("## Loop")[0]+"## Loop\n### Pass 1\nPass-back with details.\n")
+            self.assertEqual(self.change("kick")["ticket"]["stage"], "Ready for review")
+            self.assertEqual(self.change("kick")["slot"],1)
+            notify.assert_called_once()
+
+    def test_review_handoff(self):
+        v = bridge.vault
+        self.doc = self.change("includeAndQueue", report="Check the handoff")
+        path = self.root / self.doc["ticket"]["id"]
+        v.set_ticket_stage(path, v.STAGE_PROGRESS)
+        folder = v.ticket_dir(path.stem)
+        (folder/"background").touch()
+        (folder/"prompt.md").write_text(f"Ticket file (absolute): {path}")
+        (folder/"started").touch()
+        bridge.os.utime(folder/"started", (100, 100))
+        path.write_text(path.read_text().split("## Loop")[0]+"## Loop\n### Pass 1\nReviewed.\n")
+        with patch.object(v, "ticket_session_live", return_value=False), patch.object(
+                v, "notify_ready_from_path") as notify, patch.object(v, "HARVEST_QUIET_SEC", 0):
+            for code, want in [(1,1),(0,2),(0,1)]:
+                (folder/"want.json").write_text(json.dumps({"pass":want}))
+                (folder/"grok.exit").write_text(str(code))
+                bridge.os.utime(folder/"grok.exit", (200,200))
+                bridge.handle({"action":"syncList"})
+                doc = self.change("sync")
+                if code or want != 1:
+                    self.assertTrue(doc["locked"])
+                    notify.assert_not_called()
+            self.assertEqual(doc["ticket"]["stage"], "Ready for review")
+            self.assertFalse(doc["locked"])
+            self.assertEqual(doc["slot"], 1)
+            self.change("sync")
+            notify.assert_called_once()
+            self.assertEqual(path.read_text().count("### Feedback 1"), 1)
 
     def test_credit_pause(self):
         v = bridge.vault
@@ -151,6 +257,10 @@ class TicketFlow(unittest.TestCase):
         self.doc = self.change("save",feedback=markdown+" again")
         self.assertEqual(self.doc["history"][0]["display"].count("![["),
                          1)
+        self.doc = self.change("includeAndQueue", feedback="One more pass")
+        self.assertEqual(self.doc["ticket"]["stage"], "In queue")
+        self.assertTrue(self.doc["ticket"]["included"])
+        self.assertEqual(self.doc["history"][0]["feedback"], "One more pass")
         self.change("close")
         self.doc = self.change("open")
         self.assertEqual(self.doc["ticket"]["stage"],"Closed")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ship a git ref onto the testing or restaurant branch and pin env.js.
 
-Used by .github/workflows/deploy.yml. Does not force-push.
+Used by .github/workflows/deploy.yml. Uses force-with-lease only on the selected publishing branch.
 Cloud Run deploy is a separate step in the workflow (needs gcloud).
 """
 
@@ -168,6 +168,8 @@ def _gh_api(
     timeout: int = 30,
 ):
     args = [_gh_bin(), "api", path]
+    if path.endswith("/dispatches"):
+        args.extend(["-H", "X-GitHub-Api-Version: 2026-03-10"])
     if method != "GET":
         args.extend(["-X", method])
     kwargs: dict = {
@@ -259,8 +261,8 @@ def github_status() -> dict:
                 "url": it.get("html_url") or "",
             }
     except Exception as e:
+        # An optional issue lookup must not disable authenticated dispatch.
         error = str(e)
-        gh_ok = False
     return {
         "ok": gh_ok,
         "local": True,
@@ -324,50 +326,15 @@ def issue_payload(fields: dict) -> dict:
     }
 
 
-def dispatch_workflow(fields: dict) -> None:
-    """Start deploy.yml from the Mac. One click should not also need the issue event."""
-    f = fields or {}
-    target = str(f.get("target") or "testing").strip().lower() or "testing"
-    source = str(f.get("source") or "main").strip() or "main"
-    ship = str(f.get("ship") or "both").strip().lower() or "both"
-    pin = str(f.get("pin") or "auto").strip().lower() or "auto"
-    dry = "true" if yes(f.get("dry") or f.get("dry-run")) else "false"
-    confirm = "true" if yes(f.get("confirm") or f.get("confirm-restaurant")) else "false"
-    notes = str(f.get("notes") or "")
-    args = [
-        _gh_bin(),
-        "workflow",
-        "run",
-        "deploy.yml",
-        "--repo",
-        GITHUB_REPO,
-        "--ref",
-        "main",
-        "-f",
-        "target=" + target,
-        "-f",
-        "source=" + source,
-        "-f",
-        "ship=" + ship,
-        "-f",
-        "pin=" + pin,
-        "-f",
-        "dry_run=" + dry,
-        "-f",
-        "confirm_restaurant=" + confirm,
-        "-f",
-        "notes=" + notes,
-    ]
-    r = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        env=_gh_env(),
+def dispatch_workflow(fields: dict) -> dict:
+    """One dispatch. Never replay a timeout via an issue."""
+    plan = issue_payload(fields)
+    inputs = {key: plan[key] for key in ("target", "source", "ship", "pin", "notes")}
+    inputs.update(dry_run=plan["dry"], confirm_restaurant=plan["confirm"])
+    return _gh_api(
+        f"repos/{GITHUB_REPO}/actions/workflows/deploy.yml/dispatches",
+        method="POST", payload={"ref": "main", "inputs": inputs}, timeout=20,
     )
-    if r.returncode != 0:
-        err = (r.stderr or r.stdout or "workflow dispatch failed").strip()
-        raise RuntimeError(err[:500])
 
 
 def file_deploy_issue(fields: dict) -> dict:

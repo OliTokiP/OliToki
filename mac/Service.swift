@@ -17,21 +17,10 @@ func pythonEnvironment() -> [String:String] {
     env["PATH"] = "/Library/Frameworks/Python.framework/Versions/3.11/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
     return env
 }
-struct Change: Decodable, Identifiable {
-    let name, kind:String
-    let old, new:[Int]
-    var id:String { "review.\(name).\(kind).\(old).\(new)" }
-    func price(_ data:[Int]) -> String {
-        data.isEmpty ? "Unknown" : data.map { String(format:"$%.2f", Double($0)/100) }.joined(separator:" / ")
-    }
-    var before:String { kind == "New to boards" ? "Absent" : price(old) }
-    var after:String { price(new) }
-}
 struct Check: Decodable {
     var message:String?
-    var changes:[Change]?
+    var unread:Int?
     var checked:Double?
-    var push:Bool?
 }
 struct Failure:LocalizedError {
     let problem:String

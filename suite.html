@@ -320,7 +320,7 @@
       <h1>OliToki</h1>
       <small>TOKI-DASH</small>
     </section>
-    <button id="watch"><b>Menu watch</b><span id="summary">Checking OliToki.com…</span></button>
+    <button id="watch"><b>Menu Watch</b><span id="summary">Checking Toast…</span></button>
     <div class="lab">Select a destination</div>
     <div id="start" class="cards"></div>
     <details id="health"><summary>Health</summary>
@@ -353,22 +353,9 @@
   <p class="tiny" id="hint"></p>
 
   </details></main>
-  <dialog id="review">
-    <button id="exit" aria-label="Close">×</button>
-    <small>OLITOKI.COM / TOAST</small><h2>Menu watch</h2>
-    <p id="connection"></p>
-    <details><summary>Data &amp; notifications</summary>
-      <p>Checks selected Toast menus against the active board workbook every 15 minutes on this Mac. <a href="docs/TOKI_DASH.md">Setup &amp; push options</a></p>
-      <label>Preview a CSV with Item,Price headers<input id="csv" type="file" accept=".csv"></label>
-      <button id="reset">Return to live data</button>
-    </details>
-    <p id="progress" aria-live="polite"></p><div id="rows"></div>
-    <button id="handoff">Download agent checklist ↓</button>
-    <p>Review only. Use Menu Manager to edit boards. Decisions stay in this browser.</p>
-  </dialog>
-  <script defer src="js/dash.js?v=1"></script>
+  <script defer src="js/dash.js?v=3"></script>
   <script src="js/env.js?v=20260822restart2"></script>
-  <script src="js/surfaces.js?v=20261220dash"></script>
+  <script src="js/surfaces.js?v=20261230watch"></script>
   <script>
     const PAGES = "https://olitokip.github.io/OliToki";
     const RESTAURANT_API = "https://toki-api-3rx5m3qpzq-uc.a.run.app";

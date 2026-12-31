@@ -1,5 +1,10 @@
 """Local Toki-Dash integrations. No credentials or write operations in browser."""
 import csv
+import fcntl
+import hashlib
+import os
+import tempfile
+import uuid
 import io
 import json
 import re
@@ -9,7 +14,6 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 HOME = Path.home() / ".toki-dash"
-GIDS = ("1058015863", "314919644", "1684494006", "1145721787")
 TOAST = "https://ws-api.toasttab.com"
 
 
@@ -25,23 +29,6 @@ def tickets():
              stage=t.get("stage") or "Unstaged", need=t.get("need"))
         for q in state["queues"] for t in q["tickets"]
     ]}
-
-
-def boards(backend):
-    result = []
-    for gid in GIDS:
-        rows = iter(csv.reader(io.StringIO(backend.csv_for_gid(gid))))
-        next(r for r in rows if r and r[0].strip() == "Inventory")
-        keys = next(rows)
-        if not {"Item", "Include"} <= set(keys) or not any("Price" in k for k in keys):
-            raise ValueError("Inventory headers")
-        for row in rows:
-            item = dict(zip(keys, row))
-            if item.get("Include", "").lower().strip() in ("1", "true", "yes") and item.get("Item"):
-                result.append([item["Item"], [v for k, v in item.items() if "Price" in k and v]])
-    if not result:
-        raise ValueError("Empty inventory")
-    return result
 
 
 def fetch_menus(cfg):
@@ -113,47 +100,125 @@ def compare(board, source):
     return sorted(changes, key=lambda x: x["name"])
 
 
+def notification_inventory(doc, selected):
+    """One observation per stable item or option, independent of board labels."""
+    from menu_watch import catalog
+    items = {}
+    for group in catalog(doc, selected):
+        for choice in group["choices"]:
+            if choice["name"].strip().lower() in ("none", "no protein"):
+                continue
+            # Sizes are already part of the dish's effective prices.
+            if group["title"] in ("Tender Size", "Tofu Wing Size", "Boneless Wings Size"):
+                continue
+            uid = choice["id"]
+            if uid in items:
+                continue
+            price = choice["price"]
+            if choice.get("sizes"):
+                price = " / ".join(choice["sizes"])
+            elif price is not None:
+                prefix = "+" if choice["role"] == "option" else ""
+                price = f"{prefix}${price:.2f}"
+            items[uid] = dict(name=choice["name"], group=group["title"], price=price)
+    return items
+
+
+def events_since(previous, current, stamp):
+    if previous is None:
+        return []
+    events = []
+    for uid, entry in current.items():
+        before = previous.get(uid)
+        if before and before["price"] == entry["price"]:
+            continue
+        events.append(dict(entry, source=uid, id=uuid.uuid4().hex, at=stamp, read=False,
+                           kind="price" if before else "new",
+                           old=before["price"] if before else None))
+    return events
+
+
 class Watch:
     def __init__(self):
-        self.status = {"message": "Waiting for board data"}
+        self.lock = threading.Lock()
+        self.status = {"message": "Connecting to Toast"}
+        self.wake = threading.Event()
+
+    def _file(self, cfg):
+        scope = json.dumps([cfg["restaurantGuid"], sorted(cfg["menuGuids"])])
+        return HOME / ("watch-" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ".json")
+
+    def _publish(self, state, cfg):
+        events = state.get("events", [])
+        self.status = dict(events=events, unread=sum(not e["read"] for e in events),
+                           checked=state.get("checked"), mac=state.get("mac", bool(cfg.get("notify"))),
+                           phone=bool(cfg.get("ntfyTopic")))
+
+    def update(self, action, ids=()):
+        """Serialize updates with other local Dash servers sharing this account."""
+        with self.lock:
+            path = HOME / "config.json"
+            if not path.exists():
+                self.status = {"message": "Connect Toast in Toki-Dash to start monitoring."}
+                return []
+            cfg = json.loads(path.read_text())
+            target = self._file(cfg)
+            with (HOME / "watch.lock").open("a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                state = json.loads(target.read_text()) if target.exists() else {}
+                events = state.setdefault("events", [])
+                fresh = []
+                if action == "poll":
+                    self._publish(state, cfg)
+                    current = notification_inventory(fetch_menus(cfg), cfg["menuGuids"])
+                    if not current:
+                        raise ValueError("Empty menu")
+                    stamp = time.time()
+                    fresh = events_since(state.get("items"), current, stamp)
+                    state.update(checked=stamp, items=current, events=(fresh + events)[:500])
+                elif action == "read":
+                    for event in events:
+                        if event["id"] in ids:
+                            event["read"] = True
+                elif action in ("mac-on", "mac-off"):
+                    state["mac"] = action == "mac-on"
+                else:
+                    raise ValueError("Unknown action")
+                with tempfile.NamedTemporaryFile(dir=HOME, mode="w", delete=False) as tmp:
+                    json.dump(state, tmp)
+                os.replace(tmp.name, target)
+                self._publish(state, cfg)
+            return fresh
 
     def poll(self, backend, notify, port):
-        cfg_path = HOME / "config.json"
-        if not cfg_path.exists():
-            self.status = {"message": "Connect Toast or import a menu"}
+        fresh = self.update("poll")
+        if not fresh:
             return
-        cfg = json.loads(cfg_path.read_text())
-        changes = compare(index(boards(backend)), online(cfg))
-        self.status = dict(changes=changes, checked=time.time(),
-                           push=bool(cfg.get("notify") or cfg.get("ntfyTopic")))
-        state = HOME / "last.json"
-        prior = json.loads(state.read_text()) if state.exists() else []
-        count = sum(row not in prior for row in changes)
-        if count:
-            msg = f"{count} menu differences to review"
-            if cfg.get("notify"):
-                notify("Toki-Dash", msg, open_url=f"http://localhost:{port}/suite.html#review")
-            if cfg.get("ntfyTopic"):
-                topic = cfg["ntfyTopic"]
-                if not re.fullmatch(r'[A-Za-z0-9_-]{24,64}', topic):
-                    raise ValueError("Invalid push topic")
-                request("https://ntfy.sh/" + topic, msg.encode(), {"Title": "Toki-Dash"})
-        if changes != prior:
-            tmp = state.with_suffix(".tmp")
-            tmp.write_text(json.dumps(changes))
-            tmp.replace(state)
+        added = sum(event["kind"] == "new" for event in fresh)
+        message = f"{added} new items or options · {len(fresh)-added} price changes"
+        if self.status.get("mac"):
+            notify("Menu Watch", message, open_url=f"http://127.0.0.1:{port}/menu-watch.html#notifications")
+        if self.status.get("phone"):
+            topic = json.loads((HOME / "config.json").read_text()).get("ntfyTopic", "")
+            if not re.fullmatch(r'[A-Za-z0-9_-]{24,64}', topic):
+                raise ValueError("Invalid push topic")
+            request("https://ntfy.sh/" + topic, message.encode(), {"Title": "Menu Watch"})
+
+    def refresh(self):
+        try:
+            self.poll(None, self.notify, self.port)
+        except Exception as exc:
+            self.status = {**self.status, "message":
+                f"Check failed ({type(exc).__name__}). Showing the last saved notifications."}
+        return self.status
 
     def start(self, api, notify, port):
+        self.notify, self.port = notify, port
         def run():
             while True:
-                backend = api.get("backend")
-                if backend:
-                    try:
-                        self.poll(backend, notify, port)
-                    except Exception as exc:
-                        self.status = {**self.status, "message":
-                            f"Check failed ({type(exc).__name__}). Previous results may be stale."}
-                time.sleep(3 if not backend else 900 if self.status.get("checked") and not self.status.get("message") else 60)
+                status = self.refresh()
+                self.wake.wait(60 if status.get("message") else 900)
+                self.wake.clear()
         threading.Thread(target=run, daemon=True, name="toki-dash").start()
 
 
@@ -162,7 +227,7 @@ def preview(backend, body):
     items = [[r["Item"], [r["Price"]]] for r in rows if r["Item"].strip()]
     if not items:
         raise ValueError("No items")
-    return {"changes": compare(index(boards(backend)), items)}
+    return {"changes": compare(index(backend.dashboard_inventory()), items)}
 
 
 if __name__ == "__main__":

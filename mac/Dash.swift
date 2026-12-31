@@ -8,6 +8,8 @@ enum Page:String,CaseIterable {
     @NSApplicationDelegateAdaptor(TicketAlerts.self) private var alerts
     @StateObject var manager = ManagerStore()
     @StateObject var service = Service()
+    @State private var watchRefresh = 0
+    @State private var healthRefresh = 0
     @State var page:Page = CommandLine.arguments.contains("--manager") ? .manager : (CommandLine.arguments.contains("--tickets") ? .tickets : .home)
     var body:some Scene {
         Window("Toki-Dash",id:"dash") {
@@ -17,7 +19,12 @@ enum Page:String,CaseIterable {
                         Button { page = .home } label:{ Label("Toki-Dash", systemImage:"chevron.left") }
                             .keyboardShortcut("[",modifiers:.command)
                         Spacer()
-                        Button { manager.reload(force:true); Task { await service.refresh() } } label:{Image(systemName:"arrow.clockwise")}
+                        Button {
+                            if page == .health { healthRefresh += 1 }
+                            else if page == .watch { watchRefresh += 1 }
+                            else { manager.reload(force:true) }
+                            Task { await service.refresh() }
+                        } label:{Image(systemName:"arrow.clockwise")}
                             .keyboardShortcut("r",modifiers:.command)
                     }.buttonStyle(.plain).font(pop(14,"SemiBold")).padding(20)
                     Text(page.rawValue).font(pop(32,"ExtraBold")).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20).padding(.bottom,16)
@@ -26,10 +33,10 @@ enum Page:String,CaseIterable {
                     switch page {
                     case .home: Home(page:$page)
                     case .tickets: Tickets()
-                    case .health: Health()
+                    case .health: Health(refresh:healthRefresh)
                     case .deploy: Deployer()
-                    case .watch: Review()
-                    case .manager: ManagerScreen()
+                    case .watch: WatchWorkspace(refresh:watchRefresh)
+                    case .manager: ManagerScreen { page = .watch }
                     case .wall: EmptyView()
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(manager.palette.paper).foregroundStyle(manager.palette.ink)
@@ -39,7 +46,7 @@ enum Page:String,CaseIterable {
             .onChange(of:alerts.destination,initial:true) { _,stem in
                 if stem != nil {page = .tickets}
             }
-            .frame(minWidth:410,maxWidth:540,minHeight:735,maxHeight:970)
+            .frame(minWidth:410,maxWidth:page == .watch ? 1450 : 540,minHeight:735,maxHeight:970)
             .task {
                 await service.connect()
                 manager.reload()
@@ -96,8 +103,8 @@ struct Home:View {
                         Text("OliToki").font(pop(geo.size.width*0.102,"ExtraBold")).tracking(-1.4)
                         Text("TOKI-DASH").tracking(4).font(pop(17,"SemiBold")).padding(.top,-8)
                         Button { page = .watch } label:{
-                            let count = service.check.changes?.count ?? 0
-                            Label(service.ready ? (count > 0 ? "\(count) menu differences" : "Menu Watch") : service.issue.isEmpty ? "Connecting…" : service.issue,systemImage:count > 0 ? "exclamationmark.triangle.fill":"list.bullet.clipboard")
+                            let count = service.check.unread ?? 0
+                            Label(service.ready ? (count > 0 ? "\(count) new alerts · Menu Watch" : "Menu Watch") : service.issue.isEmpty ? "Connecting…" : service.issue,systemImage:count > 0 ? "bell.badge.fill":"list.bullet.clipboard")
                                 .font(pop(14,"SemiBold")).foregroundStyle(manager.palette.color(manager.palette.special)).padding(.vertical,9)
                         }.buttonStyle(.plain)
                     }.foregroundStyle(manager.palette.paper).padding(.leading,geo.size.width*0.22).padding(.bottom,geo.size.width*0.28)

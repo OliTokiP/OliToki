@@ -24,6 +24,6 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
-swiftc -module-cache-path "${SWIFT_MODULE_CACHE:-$work/cache}" -parse-as-library mac/{Dash,Service,Operations,Tickets,TicketMarkup,TicketAlerts,Manager}.swift -o "$work/Toki-Dash"
+swiftc -module-cache-path "${SWIFT_MODULE_CACHE:-$work/cache}" -parse-as-library mac/{Dash,Service,Operations,Health,Tickets,TicketMarkup,TicketAlerts,Manager}.swift -o "$work/Toki-Dash"
 mv "$work/Toki-Dash" "$app/MacOS/Toki-Dash"
 codesign --force --sign - "Toki-Dash.app"
