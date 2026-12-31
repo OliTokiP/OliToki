@@ -1,5 +1,5 @@
 window.TOKI_LIVE_STAMP = {
-  "hash": "f7138f2",
-  "hashFull": "f7138f2fe02e51357c17f2d4ab6af4782ddf90b4",
-  "subject": "Checkpoint Toki-Dash, guarded inventory saves and verified Git pushes"
+  "hash": "f85241b",
+  "hashFull": "f85241b777990a6209d46e702e7b959a404ba2eb",
+  "subject": "checkpoint 2026-12-30 22:44"
 };
