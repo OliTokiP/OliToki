@@ -833,9 +833,16 @@
     [5.62, 390.62, 772.4].forEach((top, i) => {
       const svg = layer("3050 149 3538.28 345", pitch, 345, top, 0);
       add(svg, "edge", outline);
-      const copy = svg.cloneNode(true);
-      panel.appendChild(copy);
-      rows.push({ i, svg, copy });
+      // Lay out a continuous strip for the complete finite roulette. A
+      // modulo wrap previously moved both large SVG layers by a whole pitch
+      // during the digit descent (especially on board 3). Keep the same wall
+      // phase, but let each tile travel monotonically instead.
+      const origin = [-643, -172, -567][i] - offset;
+      const initial = origin - Math.ceil(origin / pitch) * pitch;
+      const direction = i === 1 ? -1 : 1;
+      const tiles = [svg, svg.cloneNode(true), svg.cloneNode(true)];
+      for (const copy of tiles.slice(1)) panel.appendChild(copy);
+      rows.push({ initial, direction, tiles });
     });
     const digit = layer("0 0 1920 1080", 1920, 1080, 0, 0);
     const shape = slot === 3 ? 1 : slot;
@@ -843,21 +850,28 @@
     add(digit, "rim" + shape, slot === 2 ? "#fff" : outline);
     overlay.appendChild(panel);
 
+    let lastDigitY;
     function paint(ms, mode) {
       const hold = mode === "hold";
-      // Exactly one repeat per ten seconds, including across the minute wrap.
-      for (const { i, svg, copy } of rows) {
-        const origin = [-643, -172, -567][i] + (i === 1 ? -1 : 1) * ms * pitch / 10000 - offset;
-        const x = origin - Math.ceil(origin / pitch) * pitch;
-        svg.style.transform = "translate3d(" + x + "px,0,0)";
-        copy.style.transform = "translate3d(" + (x + pitch) + "px,0,0)";
+      // The production sequence lasts less than one 10s phrase period. Only
+      // the indefinite QA hold loops; the actual roulette never jumps a tile.
+      const phase = hold ? ms % 10000 : ms;
+      for (const { initial, direction, tiles } of rows) {
+        const x = initial + direction * phase * pitch / 10000;
+        const first = direction > 0 ? -1 : 0;
+        for (let j = 0; j < tiles.length; j++) {
+          tiles[j].style.transform = "translate3d(" + (x + (first + j) * pitch) + "px,0,0)";
+        }
       }
       // Compute the stepped descent from wall time so late boards join in place.
       const start = 300 + (slot - 1) * 950;
       const landed = hold ? 1 : Math.floor(Math.max(0, Math.min(1, (ms - start) / 800)) * 10) / 10;
       const exit = hold ? 0 : Math.max(0, (ms - END_MS + 1100) / 950);
       const y = (landed - 1 + exit * exit) * STAGE_H;
-      digit.style.transform = "translate3d(0," + y + "px,0)";
+      if (lastDigitY !== y) {
+        digit.style.transform = "translate3d(0," + y + "px,0)";
+        lastDigitY = y;
+      }
       const opacity = hold ? 1 : Math.max(0, Math.min(1, ms / FADE_IN_MS, (END_MS - ms) / 900));
       overlay.style.opacity = opacity;
       overlay.style.visibility = "visible";
