@@ -1,5 +1,5 @@
 window.TOKI_LIVE_STAMP = {
-  "hash": "2528f3c",
-  "hashFull": "2528f3cdcfa66540f49c31f48e18dcebb9ed7680",
-  "subject": "QA: 2026-11-05 Use faded colors on non- pattern backgrounds (pass 2)"
+  "hash": "6030e85",
+  "hashFull": "6030e85fcc98063c79ca2e6b9247118e4514a55a",
+  "subject": "Keep New Year roulette artwork scrolling continuously during digit descent"
 };
