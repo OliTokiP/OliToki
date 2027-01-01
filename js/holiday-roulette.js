@@ -1,5 +1,6 @@
 /**
- * TokiMenu — Holiday Roulette (Christmas Theme).
+ * TokiMenu — Holiday Roulette (Christmas, Lunar New Year, Galaxy).
+ * Galaxy wall preview: ?sandbox=galaxy&closed=0&roulette=4&layout=row
  *
  * When Style Theme is Christmas and Holiday Roulette is On, all four
  * boards overlay a unified “Happy Holidays!” marquee at the top of every
@@ -26,10 +27,11 @@
  * The weather clock stays armed — roulette scroll is f(nowMs). Closed
  * Status still wins.
  *
- * ?outline=1 swaps the Fraunces runs for the flattened PDF phrase
- * (assets/christmas/happy-holidays-outline.svg). Each row clones the
- * paths so currentColor is that row’s Highlight / Secondary / Special.
- * The dark ring stays #070607. Default is the live type.
+ * Outlined Text (Style column P, default Off) swaps the Fraunces runs
+ * for the flattened PDF phrase (assets/christmas/happy-holidays-outline.svg).
+ * Each row clones the paths so currentColor is that row’s Highlight /
+ * Secondary / Special. The dark ring stays #070607. Default is the live
+ * type. ?outline=1/0 overrides the sheet for QA.
  *
  * Snow: halfway through the green scene, theme-white circles (Secondary,
  * Christmas cream — never pure #fff) start at the top and get denser.
@@ -55,8 +57,9 @@
  * hidden until flakes exist, and skipped once the white veil covers them.
  * preview=all uses fewer flakes and smaller bitmaps.
  *
- * Sheet: Style and Theme Settings → Holiday Roulette (column O). Menu
- * Manager shows that row only when Theme is Christmas.
+ * Sheet: Style and Theme Settings → Holiday Roulette (column O) and
+ * Outlined Text (column P, default No). Menu Manager shows those rows
+ * only when Theme is Christmas.
  *
  * QA on the Beta workbook (the theme override does not change the rest
  * of the sheet): ?beta&theme=Christmas&roulette=4
@@ -65,9 +68,10 @@
  *                  length stays put; only the repeat divides.
  *     ?splash=1    play the scene once immediately. With roulette=2/4
  *                  the shortened clock keeps going after that play.
- *     ?splash=hold show and stay (full snow; ignores the divisor)
+ *     ?splash=hold stay on the scene (Galaxy repeats its entrance over the sky)
  *     ?roulette=0  force off
- *     ?outline=1   flattened phrase + dark ring (off unless set)
+ *     ?outline=1   flattened phrase + dark ring (overrides sheet)
+ *     ?outline=0   force Fraunces type (sheet default is Off)
  */
 (function (root) {
   "use strict";
@@ -106,6 +110,7 @@
   var mascotEl = null;
   var slot = 1;
   var sheetRoulette = false;
+  var sheetOutline = false;
   var sheetChristmas = false;
   var frozenNow = null;
   var playing = false;
@@ -256,7 +261,13 @@
 
   // roulette=1 keeps the Eastern minute. roulette=2 plays every 30s,
   // roulette=4 every 15s. The scene length does not change.
+  function lunarLoop() {
+    return lunarOn && query().get("splash") === "loop";
+  }
+
   function rouletteDivisor() {
+    if (yearTheme && root.TOKI_STORE_CLOSED) return 2;
+    if (lunarLoop() || (galaxyOn && newYearPreview() && query().get("splash") === "loop")) return 5;
     var n = Number(readRouletteRaw());
     if (!isFinite(n) || n <= 1) return 1;
     if (n > 60) n = 60;
@@ -286,16 +297,27 @@
   function readOutlineFlag() {
     try {
       var raw = query().get("outline");
-      if (raw == null || raw === "") return false;
-      raw = String(raw).trim().toLowerCase();
-      if (raw === "0" || raw === "false" || raw === "no" || raw === "off") return false;
-      if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") return true;
+      if (raw != null && raw !== "") {
+        raw = String(raw).trim().toLowerCase();
+        if (raw === "0" || raw === "false" || raw === "no" || raw === "off") return false;
+        if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") return true;
+      }
     } catch (e) {}
+    if (sheetOutline) return true;
+    try {
+      if (root.TOKI_HOLIDAY_OUTLINE) return true;
+    } catch (e) {}
+    var lp = readLastPaint();
+    if (lp && lp.holidayOutline != null) return !!lp.holidayOutline;
     return false;
   }
 
   function nowDate() {
+    if (lunarLoop()) return new Date();
     if (frozenNow) return frozenNow;
+    // All four preview frames share one machine. Independent HTTP clock
+    // samples can put a fast-moving letter on both sides of a seam.
+    if (galaxyWall) return new Date();
     var wx = root.TOKI_WEATHER_WIDGET;
     if (wx && typeof wx.nowDate === "function") return wx.nowDate();
     return new Date();
@@ -614,10 +636,344 @@
     return false;
   }
 
+  let lunarOn = false, lunarPanel, blockedMinute;
+  const wishes = [
+    ["Happy", "New Year!"],
+    ["Wishing you", "prosperity", "and good", "fortune!"],
+    ["May everything", "", "go your way!"],
+    ["Wishing you", "", "good health!"],
+    ["May the", "new year", "bring you many", "blessings!"],
+    ["May wealth", "flow in", "like water", "this new year!"]
+  ];
+
+  function wishFor(minute) {
+    // Shared six-minute bags. Even openers and odd closers keep boundaries distinct.
+    const bag = wishes.map((_, i) => i);
+    let seed = Math.floor(minute / bag.length);
+    for (let i = bag.length - 1; i > 0; i--) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const j = Math.floor(seed / 4294967296 * (i + 1));
+      [bag[i], bag[j]] = [bag[j], bag[i]];
+    }
+    for (const end of [0, bag.length - 1]) {
+      const j = bag.findIndex(n => n % 2 === end % 2);
+      if (bag[end] % 2 !== end % 2) [bag[end], bag[j]] = [bag[j], bag[end]];
+    }
+    return wishes[bag[minute % bag.length]];
+  }
+
+  // Straight star links sampled in assets/olitoki-sheep.svg coordinates.
+  function sheepConstellation() {
+    const links = [
+      // Left ear
+      "138,334 138,278 143,239 151,202 162,168 176,137 192,109 210,83 229,60 250,40 282,20 313,13 342,17 367,31 386,51 397,75 398,97 394,119 384,141 371,165 357,193 344,225 333,262 326,306 326,344",
+      // Right ear
+      "489,344 491,327 498,287 508,250 522,214 539,181 558,151 579,125 601,102 625,83 649,68 685,59 718,65 746,82 766,107 775,134 772,156 762,178 747,202 728,229 707,261 687,300 673,334",
+      // Fleece
+      "59,572 50,598 55,623 35,647 27,676 31,705 48,730 38,766 42,799 59,826 84,844 89,876 106,903 132,923 166,931 184,960 210,975 245,977 270,1002 300,1011 337,1006 365,1025 402,1035 441,1036 479,1028 510,1010 546,1016 578,1008 606,984 640,983 669,968 691,938 723,930 750,910 768,881 774,848 800,827 815,797 819,763 810,730 826,704 829,674 821,644 802,620 805,595 795,569",
+      // Face
+      "164,682 178,653 185,621 217,600 235,560 268,556 295,540 317,513 351,524 384,520 414,500 444,520 477,524 513,511 548,540 591,542 611,578 648,597 659,635 687,661 687,675 691,693 697,731 697,766 691,798 680,828 665,855 645,880 622,902 595,920 566,936 534,948 500,957 464,963 428,964 394,963 361,958 329,950 299,938 270,924 244,907 220,888 199,865 182,840 169,813 160,784 156,752 157,718 164,682",
+      // Left horn
+      "277,418 264,393 246,372 225,356 201,344 174,337 146,336 118,341 90,352 65,368 45,388 29,409 19,433 12,457 10,481 12,504 18,526 28,545 42,561 60,572 86,581 112,581 135,574 155,560 170,541 178,516 178,487 173,471 165,458 155,449 143,444 131,442 119,444 108,449 98,457 92,468 89,486 94,499 104,505 114,505 123,497",
+      // Right horn
+      "575,418 587,393 605,372 626,356 651,344 677,337 705,336 733,341 762,352 786,368 807,388 822,409 833,433 839,457 841,481 839,504 833,526 823,545 809,561 792,572 765,581 739,581 716,574 696,560 681,541 673,516 674,487 679,471 686,458 697,449 708,444 721,442 733,444 744,449 753,457 760,468 762,486 757,499 748,505 737,505 729,497",
+      // Fringe
+      "179,491 197,472 223,468 240,432 278,418 271,400 259,381 286,361 317,357 340,335 375,337 400,320 430,316 460,325 484,346 513,341 537,350 557,373 577,373 593,382 581,400 574,418 609,433 625,468 654,472 673,491"
+    ];
+    return starFigure(links, ["299,732", "557,732"], 960, 540);
+  }
+
+  // Feedback 8 star maps in reference image coordinates (450px wide).
+  function foodConstellation(board) {
+    const [cx, cy, scale, outlines] = {
+      2: [1350, 405, 2.05, [
+        "64,220 79,205 100,195 104,187 122,177 146,167 173,155 223,132 250,121 267,116 286,114 306,117 342,134 362,144 369,154 384,169 394,185 393,254 348,277 317,293 291,306 252,325 223,340 198,354 166,354 143,347 108,327 65,303 65,268 64,220",
+        "64,220 93,238 138,265 166,283 195,281 224,268 252,252 289,236 317,224 344,211 394,185",
+        "166,283 166,354",
+        "146,167 242,222 252,252 252,325",
+        "223,132 270,158 317,187 317,224 317,293",
+        "100,195 105,209 132,224 164,241 199,242 224,231 242,222",
+        "100,195 100,222 133,243 164,259 199,260 224,249 247,238",
+        "164,241 164,259", "199,242 199,260",
+        "317,187 342,175 364,162 369,154 369,180 342,194 317,206"
+      ]],
+      3: [640, 480, 2.28, [
+        "134,58 154,61 179,65 207,69 249,75 274,78 298,81 322,84 325,109 327,127 319,123 309,130 287,127 270,124 246,121 224,118 200,115 174,111 163,109 144,106 128,102 128,93 132,72 134,58",
+        "179,65 177,85 174,111 166,132 162,150 158,171 153,197 150,236 150,280 150,320 170,324 200,331 230,337 254,341 254,303 254,256 259,199 265,169 270,144 270,124 272,104 274,78",
+        "162,150 200,157 231,163 265,169",
+        "176,203 202,208 229,213", "184,225 218,231",
+        "135,104 131,117 126,138 119,167 113,191 112,223 112,254 112,294 112,330 112,354 133,358 159,363 184,369 210,375 261,387 285,392 306,374 326,357 345,341 345,318 345,279 345,248 345,223 345,189 340,176 333,156 326,138 319,123 322,84",
+        "322,84 314,109 309,130 305,151 301,171 295,199 285,240 285,267 285,302 285,328 285,363 285,392",
+        "285,240 305,222 326,204 345,189","305,222 306,269 307,299 299,341 285,392","307,299 345,341"
+      ]],
+      4: [1340, 393, 1.52, [
+        "38,145 60,136 87,129 116,121 148,112 180,104 212,95 243,87 273,79 290,75 304,82 325,94 347,107 369,121 392,134 417,151 413,178 408,217 404,253 399,286 364,299 329,312 293,325 255,339 219,353 178,368 143,345 112,323 84,302 55,282 51,251 47,214 42,177 38,145",
+        "38,145 64,162 88,178 112,194 137,209 163,231 198,220 238,208 282,194 320,182 359,169 392,158 417,151",
+        "38,145 92,150 127,153 167,155 197,146 227,138 260,129 283,122 312,128 343,135 379,143 417,151",
+        "137,209 156,175 167,155","283,122 304,82",
+        "163,231 167,279 171,320 178,368 190,338 204,304 217,272 233,233 204,234 163,231",
+        "417,151 354,192 369,224 383,252 399,286"
+      ]]
+    }[board];
+    const links = outlines.map(line => line.split(" ").map(pair => {
+      const [x, y] = pair.split(",");
+      return [Math.round((x - 225) * scale), Math.round((y - 225) * scale)];
+    }).join(" "));
+    return starFigure(links, [], cx, cy, true);
+  }
+
+  function starFigure(links, details, cx, cy, food = false) {
+    const dots = new Set(links.join(" ").split(" "));
+    const lines = links.map(points => '<polyline points="' + points + '"/>').join("");
+    const stars = [...dots, ...details].map(point => {
+      const [x,y] = point.split(",");
+      return `<circle cx="${x}" cy="${y}" r="${food ? 3.25 : 2.5}"/>`;
+    }).join("");
+    return `<svg style="position:absolute;left:${cx-960}px;top:${cy-475}px;width:1920px;height:950px" viewBox="${food ? "-960 -475 1920 950" : "0 0 851 1046"}" fill="currentColor">
+      <g fill="none" stroke="currentColor" stroke-width="${food ? 1.4 : 1.25}" opacity=".55">${lines}</g>${stars}</svg>`;
+  }
+
+  function startLunar(elapsed, mode) {
+    const panel = lunarPanel = document.createElement("div");
+    panel.className = "lunar-trace";
+    const track = document.getElementById("bg-pattern-track");
+    track.insertBefore(panel, track.querySelector(".lunar-gallery"));
+    document.body.classList.add("lunar-wish");
+    overlay.classList.add("lunar-playing");
+    const period = parseFloat(track.style.getPropertyValue("--sky-period"));
+    const drift = track.style.animationPlayState === "running" && period ? 1920 / period : 0;
+    const lines = wishFor(Math.floor(nowDate().getTime() / (lunarLoop() ? 12000 : 60000)));
+    const message = lines.filter(Boolean).join(" ");
+    const offset = (slot - 1) * 1920;
+    const copy = document.createElement("div");
+    panel.innerHTML = (slot === 1 ? sheepConstellation() : foodConstellation(slot)) +
+      `<svg width="0" height="0"><path d="M0 440 Q3840 -190 7680 440"/></svg>
+       <div class="lunar-flight" style="left:${-offset}px;width:1920px"><i></i></div>`;
+    const spark = panel.querySelector("i");
+    const path = panel.querySelector("path");
+    const length = path.getTotalLength();
+    copy.style.cssText = `position:absolute;top:0;left:${-offset}px;width:7680px;height:1080px;display:grid;place-items:center;text-shadow:0 0 8px #060e24,0 6px 16px #060e24;white-space:nowrap`;
+    copy.textContent = message;
+    copy.style.fontSize = Math.min(820, 12900/message.length) + "px";
+    copy.className = "lunar-copy";
+    overlay.appendChild(copy);
+    panel.paint = ms => {
+      const t = mode === "hold" ? 3000 : ms;
+      const figure = panel.firstElementChild;
+      figure.style.transform = `translate3d(${-drift*t/1000}px,0,0)`;
+      figure.style.opacity = Math.max(0, Math.min(1, (t-1000)/1800));
+      if (!panel.spent) {
+        const progress = Math.max(0, Math.min(1,(t-150)/2800));
+        const p = path.getPointAtLength(progress*length);
+        const behind = path.getPointAtLength(Math.max(0, progress*length-16));
+        const angle = Math.atan2(behind.y-p.y, behind.x-p.x);
+        spark.style.transform = `translate(${p.x}px,${p.y}px) rotate(${angle}rad)`;
+        spark.style.opacity = Math.min(1,progress*8,(1-progress)*8);
+        panel.spent = progress === 1;
+      }
+      copy.style.opacity = Math.max(0,Math.min(1,(t-1050)/200,(7850-t)/600));
+      const opacity = Math.max(0,Math.min(1,t/650,(END_MS-t)/900));
+      panel.style.opacity = opacity;
+      overlay.style.visibility = "visible";
+      overlay.style.opacity = opacity;
+      document.body.style.setProperty("--menu-visibility", 1-opacity);
+    };
+  }
+
+  // Galaxy Welcome Splash.pdf, pages 2–3 and 5–6. Gold is outline only.
+  let galaxyOn = false, galaxyWall = false, welcome;
+  const welcomeColors = ["#000", "var(--secondary-color)", "var(--highlight)"];
+  const welcomeGlyphs = 17; // Includes the exclamation point.
+  const lockStep = 21; // A multiple of three so W lands on black first.
+
+  function welcomeStep(ms) {
+    // Integrate 8 → 5 steps/s over 3s, then hold 5. Use the shared scene
+    // clock so a late board joins the chase without replaying missed steps.
+    const seconds = ms / 1000;
+    const lead = Math.min(seconds, 3);
+    return Math.min(lockStep + welcomeGlyphs - 1,
+      Math.floor(5 * seconds + lead * (3 - lead / 2)));
+  }
+
+  // The regular Galaxy rotation always plays Welcome. Preview the separate
+  // New Year scene with ?sandbox=galaxy&galaxyMessage=2027&roulette=1&splash=loop.
+  let yearTheme = false;
+  function newYearPreview() {
+    if (yearTheme) return true;
+    return query().get("sandbox") === "galaxy" && query().get("galaxyMessage") === "2027";
+  }
+
+  function createNewYear() {
+    const panel = document.createElement("div");
+    panel.className = "galaxy-welcome";
+    const backgrounds = ["#fff", "#26bbcb", "#000", "#ffb703"];
+    panel.style.backgroundColor = backgrounds[slot - 1];
+    // New Year 2027 Splash.ai includes bezel gaps. Repeat the first full
+    // phrase at its Illustrator spacing on the continuous wall.
+    const pitch = 3538.28;
+    const offset = (slot - 1) * BOARD_W;
+    function layer(viewBox, width, height, top, left) {
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", viewBox);
+      svg.setAttribute("width", width);
+      svg.setAttribute("height", height);
+      svg.style.top = top + "px";
+      svg.style.left = left + "px";
+      panel.appendChild(svg);
+      return svg;
+    }
+    function add(svg, id, fill) {
+      const use = document.createElementNS(SVG_NS, "use");
+      use.setAttribute("href", "assets/bgs/Galaxy/new-year.svg?v=20261222ai#" + id);
+      use.setAttribute("fill", fill);
+      svg.appendChild(use);
+    }
+    const rows = [];
+    const outline = slot === 3 ? "#fff" : "#000";
+    [5.62, 390.62, 772.4].forEach((top, i) => {
+      const svg = layer("3050 149 3538.28 345", pitch, 345, top, 0);
+      add(svg, "edge", outline);
+      const copy = svg.cloneNode(true);
+      panel.appendChild(copy);
+      rows.push({ i, svg, copy });
+    });
+    const digit = layer("0 0 1920 1080", 1920, 1080, 0, 0);
+    const shape = slot === 3 ? 1 : slot;
+    add(digit, "digit" + shape, ["#26bbcb", "#000", "#ffb703", "#fff"][slot - 1]);
+    add(digit, "rim" + shape, slot === 2 ? "#fff" : outline);
+    overlay.appendChild(panel);
+
+    function paint(ms, mode) {
+      const hold = mode === "hold";
+      // Exactly one repeat per ten seconds, including across the minute wrap.
+      for (const { i, svg, copy } of rows) {
+        const origin = [-643, -172, -567][i] + (i === 1 ? -1 : 1) * ms * pitch / 10000 - offset;
+        const x = origin - Math.ceil(origin / pitch) * pitch;
+        svg.style.transform = "translate3d(" + x + "px,0,0)";
+        copy.style.transform = "translate3d(" + (x + pitch) + "px,0,0)";
+      }
+      // Compute the stepped descent from wall time so late boards join in place.
+      const start = 300 + (slot - 1) * 950;
+      const landed = hold ? 1 : Math.floor(Math.max(0, Math.min(1, (ms - start) / 800)) * 10) / 10;
+      const exit = hold ? 0 : Math.max(0, (ms - END_MS + 1100) / 950);
+      const y = (landed - 1 + exit * exit) * STAGE_H;
+      digit.style.transform = "translate3d(0," + y + "px,0)";
+      const opacity = hold ? 1 : Math.max(0, Math.min(1, ms / FADE_IN_MS, (END_MS - ms) / 900));
+      overlay.style.opacity = opacity;
+      overlay.style.visibility = "visible";
+      setCover(opacity === 1);
+    }
+    return { panel, paint };
+  }
+
+  function createWelcome() {
+    const panel = document.createElement("div");
+    panel.className = "galaxy-welcome";
+    const sky = document.createElement("div");
+    sky.className = "welcome-sky";
+    panel.appendChild(sky);
+    const artwork = document.createElement("div");
+    artwork.className = "welcome-art";
+    panel.appendChild(artwork);
+    // Page 5 includes physical gaps between screens. Center the 3319px
+    // outline on the continuous wall and retain the PDF's stagger and crop.
+    const scale = 3318.9 / 4231.06;
+    const pitch = 3376;
+    const restingX = (WALL_W - 3318.9) / 2;
+    const offset = (slot - 1) * BOARD_W;
+    function lettering(top, layer) {
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", "0 0 4232 347");
+      svg.setAttribute("width", 4232 * scale);
+      svg.setAttribute("height", 347 * scale);
+      svg.style.top = top + "px";
+      const use = document.createElementNS(SVG_NS, "use");
+      use.setAttribute("href", "assets/bgs/Galaxy/welcome.svg?v=20261221welcome4#" + layer);
+      svg.appendChild(use);
+      artwork.appendChild(svg);
+      return svg;
+    }
+    // The constellation crosses the colored ink, underneath every outline.
+    const face = lettering(411.02, "fill");
+    face.classList.add("welcome-face");
+    const ink = face.firstChild;
+    let lastStep = -1, lastChange = -Infinity;
+    function colorLetters(ms) {
+      const step = welcomeStep(ms);
+      if (step === lastStep) return;
+      // A dropped frame can put two boundaries close together. Keep at
+      // least 1/14 second between changes even when catching up.
+      if (ms >= lastChange && ms - lastChange < 1000 / 14) return;
+      // From 3.3s onward each black beat locks the next glyph. By 6.5s
+      // the whole phrase is black. A new loop repaints every glyph.
+      const start = step > lastStep ? Math.max(0, lastStep - lockStep + 1) : 0;
+      for (let i = start; i < welcomeGlyphs; i++) {
+        const color = step >= lockStep + i ? 0 : (i + 3 - step % 3) % 3;
+        ink.style.setProperty("--ink-" + i, welcomeColors[color]);
+      }
+      lastStep = step;
+      lastChange = ms;
+    }
+    const stars = document.createElement("div");
+    stars.className = "welcome-stars";
+    stars.style.backgroundImage = "url(assets/bgs/Galaxy/welcome-" + slot + ".webp)";
+    artwork.appendChild(stars);
+    const rows = [-151.66, 134.37, 411.02, 685.56, 963.59].map(top =>
+      [lettering(top, "shadow"), lettering(top, "shadow")]);
+    overlay.appendChild(panel);
+
+    function move(el, x, extra = "") {
+      el.style.transform = "translate3d(" + x.toFixed(3) + "px,0,0)" + extra;
+    }
+    function row(index, origin) {
+      const local = origin - offset;
+      const first = Math.floor(-local / pitch);
+      for (let k = first; k <= first + 1; k++) {
+        const el = rows[index][k & 1];
+        if (index === 2) el.classList.toggle("welcome-gold", k === 0);
+        move(el, local + k * pitch);
+      }
+    }
+    function paint(ms, mode) {
+      const hold = mode === "hold";
+      // Held previews repeat on a common ten-second clock. Only the artwork
+      // fades between passes, so the menu stays covered and the sky keeps moving.
+      const duration = hold ? 10000 : END_MS;
+      if (hold) ms %= duration;
+      const u = 1 - ms / duration;
+      // Cubic Bézier (.12, 1, .45333…, 1). Its time axis reduces to
+      // x = .36t + .64t². Invert it for a quick launch and a 6.6s ease
+      // into the 37.5 px/s crawl, still crossing the wall center at 7s.
+      const x = Math.min(1, ms / 6600);
+      const t = (Math.sqrt(.36 ** 2 + 2.56 * x) - .36) / 1.28;
+      const travel = .958 * (1 - t) ** 3 + .006 * ((7000 - ms) / 1000);
+      const center = restingX + 6250 * travel;
+      colorLetters(ms);
+      row(0, restingX + 7.59 + 4100 * travel);
+      row(1, restingX - 310.87 - 4800 * travel);
+      row(2, center);
+      row(3, restingX - 310.87 - 5550 * travel);
+      row(4, restingX + 21.96 + 4650 * travel);
+      move(face, center - offset);
+      move(stars, (slot % 2 ? 1 : -1) * (110 * u ** 3 + 60 * u), " rotate(var(--tilt))");
+      const pan = hold ? .5 - .5 * Math.cos(2 * Math.PI * u) : u;
+      sky.style.transform = "translateY(" + (slot % 2 ? 1 : -1) * 90 * pan + "px)";
+      const opacity = Math.max(0, Math.min(1, ms / FADE_IN_MS, (duration - ms) / 650));
+      if (hold) artwork.style.opacity = opacity;
+      overlay.style.opacity = hold ? 1 : opacity;
+      overlay.style.visibility = "visible";
+      setCover(hold || opacity === 1);
+    }
+    return { panel, paint };
+  }
+
   function enabled() {
     if (readSplashMode() === "off") return false;
-    if (root.TOKI_STORE_CLOSED) return false;
-    return christmasOn() && rouletteOn();
+    if (root.TOKI_STORE_CLOSED) return yearTheme && readForceRoulette() !== false;
+    if (galaxyOn) return readForceRoulette() ?? sheetRoulette;
+    // A cached Christmas paint must not start the wrong one-shot before Style arrives.
+    if (query().get("sandbox") === "galaxy") return false;
+    return (lunarOn || christmasOn()) && rouletteOn();
   }
 
   function ensureOverlay() {
@@ -922,6 +1278,8 @@
   }
 
   function paintFrame(elapsed, mode) {
+    if (welcome) return welcome.paint(elapsed, mode);
+    if (lunarPanel) return lunarPanel.paint(elapsed);
     if (!overlay || !tracks.length) return;
     ensureSnow();
     if (!phraseW) phraseW = measurePhrase();
@@ -1037,6 +1395,20 @@
   }
 
   function hideOverlay() {
+    if (welcome) {
+      welcome.panel.remove();
+      welcome = null;
+      overlay.classList.remove("galaxy-playing");
+      overlay.setAttribute("aria-label", "Holiday roulette");
+    }
+    if (lunarPanel) {
+      document.body.classList.remove("lunar-wish");
+      document.body.style.removeProperty("--menu-visibility");
+      overlay.classList.remove("lunar-playing");
+      overlay.querySelector(".lunar-copy").remove();
+      lunarPanel.remove();
+      lunarPanel = null;
+    }
     stopRaf();
     playing = false;
     // Uncover first, then drop the halt. Resume snaps the current pose
@@ -1065,7 +1437,13 @@
 
   function rafLoop(mode) {
     stopRaf();
-    function frame() {
+    let wall = window;
+    if (galaxyWall) {
+      try {
+        if (window.parent.document.timeline) wall = window.parent;
+      } catch (e) { /* Cross-origin embed keeps the board clock. */ }
+    }
+    function frame(timestamp) {
       rafId = 0;
       if (!playing || !overlay) return;
       if (document.hidden) return;
@@ -1084,13 +1462,23 @@
           hideOverlay();
           return;
         }
-      } else if (mode === "hold") {
-        elapsed = msIntoMinute(nowDate());
-        paintFrame(elapsed, "hold");
-        if (!frozenNow) rafId = window.requestAnimationFrame(frame);
-        return;
       } else {
-        elapsed = msIntoSlot(nowDate());
+        // Use the preview's single timeline. Rounding each iframe's own
+        // time origin can put adjacent boards on opposite color steps.
+        let clock;
+        if (galaxyWall && !frozenNow) {
+          const wallTime = wall.document.timeline?.currentTime;
+          clock = new Date(Math.round(wallTime == null
+            ? performance.timeOrigin + timestamp : wall.performance.timeOrigin + wallTime));
+        } else {
+          clock = nowDate();
+        }
+        if (mode === "hold") {
+          paintFrame(msIntoMinute(clock), mode);
+          if (!frozenNow) rafId = window.requestAnimationFrame(frame);
+          return;
+        }
+        elapsed = msIntoSlot(clock);
         if (elapsed > splashWindowMs()) {
           hideOverlay();
           return;
@@ -1113,40 +1501,52 @@
     ensureOverlay();
     if (!overlay) return;
     slot = boardSlot();
-    if (!fontReady) return;
-    applyMascot();
-    refreshThemeWhite();
-    overlay.hidden = false;
-    // Force a blank frame before the measured paint. The skip-cache must
-    // match these writes or a second play() leaves the plate at opacity 0.
-    overlay.style.opacity = "0";
-    overlay.style.visibility = "hidden";
-    paintedOp = "0";
-    paintedVis = "hidden";
-    void overlay.offsetWidth;
-    if (useOutline()) {
-      fitCopies();
-      if (!phraseW) phraseW = measurePhrase();
-      fitCopies();
+    if (galaxyOn) {
+      const newYear = newYearPreview();
+      if (!welcome) welcome = newYear ? createNewYear() : createWelcome();
+      overlay.classList.add("galaxy-playing");
+      overlay.setAttribute("aria-label", newYear ? "Happy New Year! 2027" : "Welcome to OliToki!");
+      overlay.hidden = false;
+    } else if (lunarOn) {
+      if (lunarPanel || !document.querySelector("#bg-pattern-track .lunar-gallery")) return;
+      overlay.hidden = false;
+      startLunar(mode === "tick" ? msIntoSlot(nowDate()) : 0, mode);
     } else {
-      if (!phraseW) phraseW = measurePhrase();
-      fitCopies();
-    }
-    if (overlay) overlay.setAttribute("data-outline", useOutline() ? "1" : "0");
-    if (!phraseW) {
-      window.setTimeout(function () {
-        if (playing && overlay && !phraseW) {
-          if (useOutline()) fitCopies();
-          phraseW = measurePhrase();
-          if (phraseW) {
-            fitCopies();
-            paintFrame(
-              mode === "now" ? 0 : mode === "hold" ? msIntoMinute(nowDate()) : msIntoSlot(nowDate()),
-              mode
-            );
+      if (!fontReady) return;
+      applyMascot();
+      refreshThemeWhite();
+      overlay.hidden = false;
+      // Force a blank frame before the measured paint. The skip-cache must
+      // match these writes or a second play() leaves the plate at opacity 0.
+      overlay.style.opacity = "0";
+      overlay.style.visibility = "hidden";
+      paintedOp = "0";
+      paintedVis = "hidden";
+      void overlay.offsetWidth;
+      if (useOutline()) {
+        fitCopies();
+        if (!phraseW) phraseW = measurePhrase();
+        fitCopies();
+      } else {
+        if (!phraseW) phraseW = measurePhrase();
+        fitCopies();
+      }
+      if (overlay) overlay.setAttribute("data-outline", useOutline() ? "1" : "0");
+      if (!phraseW) {
+        window.setTimeout(function () {
+          if (playing && overlay && !phraseW) {
+            if (useOutline()) fitCopies();
+            phraseW = measurePhrase();
+            if (phraseW) {
+              fitCopies();
+              paintFrame(
+                mode === "now" ? 0 : mode === "hold" ? msIntoMinute(nowDate()) : msIntoSlot(nowDate()),
+                mode
+              );
+            }
           }
-        }
-      }, 50);
+        }, 50);
+      }
     }
     var elapsed =
       mode === "now" ? 0 : mode === "hold" ? msIntoMinute(nowDate()) : msIntoSlot(nowDate());
@@ -1159,7 +1559,7 @@
     }
     lastMinuteKey = key;
     playing = true;
-    setMenuHalt(true);
+    if (!lunarOn) setMenuHalt(true);
     overlay.setAttribute("aria-hidden", "false");
     overlay.classList.add("is-visible");
     if (mode === "now") playStartedAt = Date.now();
@@ -1191,6 +1591,7 @@
     ensureOverlay();
     if (!overlay) return;
     slot = boardSlot();
+    if (lunarOn || galaxyOn) return runPlay(key, mode);
     playPending = true;
     Promise.all([loadFont(), preloadArt(), loadOutline()]).then(function () {
       playPending = false;
@@ -1220,9 +1621,10 @@
       if (!splashNowDone || playing || playPending || rouletteDivisor() <= 1) return;
     }
     var now = nowDate();
+    if (lunarOn && minuteKey(now) === blockedMinute) return;
     var key = slotKey(now);
     var elapsed = msIntoSlot(now);
-    maybeSyncClock(elapsed);
+    if (!galaxyWall && !lunarLoop()) maybeSyncClock(elapsed);
     // After ?splash=1, do not restart the slot that one-shot just covered.
     var skipSlot = splashNowDone && splashMode === "now" && key === lastMinuteKey && !playing;
     if (elapsed <= splashWindowMs()) {
@@ -1278,6 +1680,7 @@
     tickRoulette();
     if (frozenNow) return;
     window.removeEventListener("toki:clock-tick", onClockTick);
+    if (galaxyWall || lunarLoop()) return fallbackClock();
     window.addEventListener("toki:clock-tick", onClockTick);
     var wx = root.TOKI_WEATHER_WIDGET;
     if (wx && typeof wx.startClock === "function") {
@@ -1297,8 +1700,7 @@
       armTimer = 0;
       return;
     }
-    loadFont();
-    preloadArt();
+    if (!lunarOn && !galaxyOn) { loadFont(); preloadArt(); }
     var mode = readSplashMode();
     if (mode === "hold") {
       play(minuteKey(nowDate()), "hold");
@@ -1310,13 +1712,29 @@
   function onThemeChange(ev) {
     var d = ev && ev.detail;
     var C = root.TOKI_CHRISTMAS;
+    if (d && d.themeName != null) {
+      const year = !!root.TOKI_THEME_PATTERN?.isNewYear(d.themeName);
+      const next = !year && !!root.TOKI_THEME_PATTERN?.fixedColors("theme", d.themeName);
+      const nextGalaxy = !next && (year || !!d.galaxy);
+      if ((year !== yearTheme || next !== lunarOn || nextGalaxy !== galaxyOn) && playing) hideOverlay();
+      yearTheme = year;
+      galaxyOn = nextGalaxy;
+      galaxyWall = nextGalaxy && isWallPreview();
+      lunarOn = next;
+    }
     if (d && d.themeName && C) sheetChristmas = C.isChristmas(d.themeName);
     if (d && d.christmas != null) sheetChristmas = !!d.christmas;
     if (d && d.holidayRoulette != null) sheetRoulette = !!d.holidayRoulette;
+    if (d && d.holidayOutline != null) sheetOutline = !!d.holidayOutline;
     syncEnabled();
-    if (playing && overlay && !overlay.hidden) {
+    if (!lunarOn && !galaxyOn && playing && overlay && !overlay.hidden) {
       applyMascot();
       refreshThemeWhite();
+      loadOutline().then(function () {
+        phraseW = 0;
+        fitCopies();
+        phraseW = measurePhrase();
+      });
     }
   }
 
@@ -1328,6 +1746,7 @@
     frozenNow = readFrozenNow();
     ensureOverlay();
     if (root.TOKI_HOLIDAY_ROULETTE) sheetRoulette = true;
+    if (root.TOKI_HOLIDAY_OUTLINE) sheetOutline = true;
     var mode = readSplashMode();
     if (mode === "hold" || mode === "now") {
       if (enabled()) {
@@ -1351,6 +1770,7 @@
     });
     window.addEventListener("toki:theme-change", onThemeChange);
     window.addEventListener("toki:closed-change", function () {
+      if (!root.TOKI_STORE_CLOSED) blockedMinute = minuteKey(nowDate());
       syncEnabled();
     });
   }

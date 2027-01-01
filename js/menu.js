@@ -1277,6 +1277,7 @@
     encoreBackgroundColor: 12, // M — Color Picker / hex (Encore plate)
     spookyRoulette: 13, // N — Yes/No Holiday Splash (Halloween child)
     holidayRoulette: 14, // O — Yes/No Christmas wall marquee
+    holidayOutline: 15, // P — Yes/No outlined Happy Holidays art (default No)
   };
   const STYLE_REVISED_THEME = {
     themeName: 0,
@@ -1419,6 +1420,7 @@
     themeName: "",
     spookyRoulette: false,
     holidayRoulette: false,
+    holidayOutline: false,
     mainColor: "#000000",
     secondaryColor: "#ffffff",
     // Stage BG: color plate always on; image optional on top with FX
@@ -1661,6 +1663,7 @@
   }
 
   function isHolidayRouletteOn() {
+    if (document.body.classList.contains("lunar-wish")) return false;
     try {
       const ui = window.TOKI_HOLIDAY_ROULETTE_UI;
       if (ui && typeof ui.playing === "function") return !!ui.playing();
@@ -1984,7 +1987,17 @@
       return raw ? JSON.parse(raw) : null;
     } catch (e) { return null; }
   }
+  function yearSandbox() {
+    return new URLSearchParams(location.search).get("sandbox") === "newyear";
+  }
+  function galaxySandbox() {
+    return new URLSearchParams(location.search).get("sandbox") === "galaxy";
+  }
+  function lanternSandbox() {
+    return new URLSearchParams(location.search).get("sandbox") === "lanterns";
+  }
   function writeLastPaint(p) {
+    if (yearSandbox() || galaxySandbox() || lanternSandbox()) return;
     if (!p || !p.main) return;
     try { localStorage.setItem(LAST_PAINT_KEY, JSON.stringify(p)); } catch (e) {}
   }
@@ -1999,9 +2012,11 @@
     root.style.setProperty("--highlight-new", lp.special || lp.highlight);
     if (lp.spookyRoulette != null) config.spookyRoulette = !!lp.spookyRoulette;
     if (lp.holidayRoulette != null) config.holidayRoulette = !!lp.holidayRoulette;
+    if (lp.holidayOutline != null) config.holidayOutline = !!lp.holidayOutline;
     try {
       window.TOKI_SPOOKY_ROULETTE = !!config.spookyRoulette;
       window.TOKI_HOLIDAY_ROULETTE = !!config.holidayRoulette;
+      window.TOKI_HOLIDAY_OUTLINE = !!config.holidayOutline;
     } catch (e) {}
     if (isDrinks && lp.bgColorOverride) {
       config.bgColorOverride = true;
@@ -2025,7 +2040,6 @@
       }
       if (document.body) document.body.classList.add("ann-solid-bg");
     }
-    applyHalloweenMark(lp.themeName);
     return true;
   }
   function captureLastPaintFromConfig(themeNameHint) {
@@ -2037,6 +2051,7 @@
       special: config.highlightSpecial || "#fff900",
       spookyRoulette: !!config.spookyRoulette,
       holidayRoulette: !!config.holidayRoulette,
+      holidayOutline: !!config.holidayOutline,
     };
     if (isDrinks) {
       p.bgColorOverride = !!config.bgColorOverride;
@@ -3269,13 +3284,13 @@
     return parseTextAlign("", defaultVal);
   }
 
-  function applyHalloweenMark(themeNameHint) {
+  function applyThemeMark(themeNameHint) {
     const H = window.TOKI_HALLOWEEN;
     const C = window.TOKI_CHRISTMAS;
-    if (!H && !C) return;
     let name =
       (H && H.urlThemeOverride && H.urlThemeOverride()) ||
       (C && C.urlThemeOverride && C.urlThemeOverride()) ||
+      (yearSandbox() && "New Year Galaxy") ||
       themeNameHint ||
       config.themeName ||
       "";
@@ -3300,6 +3315,7 @@
     const logo = document.getElementById("logo");
     if (logo) {
       const svg = logo.querySelector(".logo-mark") || logo.querySelector("svg");
+      const yearCostume = window.TOKI_THEME_PATTERN.newYearCostumeUrl(name);
       let img = logo.querySelector(".logo-costume");
       if (!img) {
         img = document.createElement("img");
@@ -3308,13 +3324,13 @@
         img.draggable = false;
         logo.appendChild(img);
       }
-      if (on) {
-        const layout = H.layoutFromConfig(cfg);
-        const src = H.costumeUrl(layout);
+      if (on || yearCostume) {
+        const layout = on && H.layoutFromConfig(cfg);
+        const src = yearCostume || H.costumeUrl(layout);
         if (img.getAttribute("src") !== src) img.src = src;
         img.hidden = false;
         if (svg) svg.setAttribute("hidden", "");
-        logo.setAttribute("aria-label", H.costumeLabel(layout));
+        logo.setAttribute("aria-label", yearCostume ? "Toki in New Year shades" : H.costumeLabel(layout));
       } else {
         img.hidden = true;
         if (svg) svg.removeAttribute("hidden");
@@ -3324,14 +3340,17 @@
     try {
       window.TOKI_SPOOKY_ROULETTE = !!config.spookyRoulette;
       window.TOKI_HOLIDAY_ROULETTE = !!config.holidayRoulette;
+      window.TOKI_HOLIDAY_OUTLINE = !!config.holidayOutline;
       window.dispatchEvent(
         new CustomEvent("toki:theme-change", {
           detail: {
             themeName: name,
             halloween: on,
             christmas: xmas,
+            galaxy: !on && !xmas && !!config.galaxyWelcome,
             spookyRoulette: !!config.spookyRoulette,
             holidayRoulette: !!config.holidayRoulette,
+            holidayOutline: !!config.holidayOutline,
           },
         })
       );
@@ -3361,7 +3380,7 @@
     applyDisclaimerContent();
     applyDisclaimerColor();
     applyEncoreSpotlightChrome(null);
-    applyHalloweenMark(config.themeName);
+    applyThemeMark(config.themeName);
   }
 
   /**
@@ -3566,6 +3585,19 @@
    *   so New → Special does not snap to regular Highlight during zoom-out.
    * @param {{forceClear?: boolean}} [opts]
    */
+  function syncEncoreThemeVeil(stage, enabled) {
+    const veil = stage && stage.querySelector(".family-portrait-veil");
+    if (!veil) return;
+    if (enabled && window.TOKI_THEME_PATTERN.isNewYear(config.themeName)) {
+      window.TOKI_THEME_PATTERN(veil, "Theme", config.themeName);
+      window.TOKI_THEME_PATTERN.yearSpeed(veil, config.bgScrollSpeed || 1);
+    } else {
+      const pattern = veil.querySelector(".year-scroll");
+      if (pattern) pattern.remove();
+      veil.classList.remove("theme-tile");
+    }
+  }
+
   function applyEncoreSpotlightChrome(item, opts) {
     opts = opts || {};
     const stage = els.familyPortrait;
@@ -3583,6 +3615,7 @@
         forceClear: true,
         clearVars: !!(opts.forceClear || !isEncoreActiveNow()),
       });
+      syncEncoreThemeVeil(stage, false);
       if (opts.forceClear || !isEncoreActiveNow()) {
         stage.style.removeProperty("background-color");
         const ready =
@@ -3600,13 +3633,14 @@
     }
 
     const type = normalizedEncoreSpotlightType(config.encoreSpotlightType);
-    const colorMode =
-      config.encoreSpotlightColor === "highlight" ? "highlight" : "black";
+    const colorMode = config.encoreSpotlightColor === "black" ? "black" : "highlight";
     let veilHex = "#000000";
     let preserveVeil = false;
     if (colorMode === "highlight") {
       if (item) {
-        veilHex = item.isNew
+        veilHex = config.encoreSpotlightColor === "special"
+          ? config.highlightSpecial || "#ffb703"
+          : item.isNew
           ? config.highlightSpecial || config.highlight || "#fff900"
           : config.highlight || "#26bbcb";
         veilHex = normalizeHex(veilHex) || veilHex || "#26bbcb";
@@ -3618,13 +3652,14 @@
     if (veilHex) veilHex = atmosphereHex(veilHex);
     TOKI_MOTION.applyEncoreChrome(stage, {
       type: type,
-      colorMode: colorMode,
+      colorMode: config.encoreSpotlightColor === "special" ? "special" : colorMode,
       veilHex: veilHex,
       preserveVeil: preserveVeil,
       fallbackHex: atmosphereHex(
         normalizeHex(config.highlight) || config.highlight || "#26bbcb"
       ),
     });
+    syncEncoreThemeVeil(stage, config.encoreSpotlightColor !== "black");
     syncEncoreHardShadowMode();
   }
 
@@ -5469,10 +5504,13 @@
     const bgPattern = Object.prototype.hasOwnProperty.call(parsed, "bgPattern")
       ? parsed.bgPattern
       : config.bgPattern;
-    if (isStripesPatternToken(bgPattern)) {
+    if (isBackgroundPattern(bgPattern)) {
       bgImage = null;
     }
-    const bgColorOverride = isDrinks && !!parsed.bgColorOverride;
+    // The Drinks solid override only changes its menu, not the shared wall.
+    const galaxyWallpaper = /galaxy-bg/i.test(bgImage || "");
+    const bgColorOverride = isDrinks && !galaxySandbox() && !!parsed.bgColorOverride &&
+      !(window.TOKI_THEME_PATTERN.isNewYear(parsed.themeName) && /^theme$/i.test(bgPattern));
     const bgColorOverrideChoice = bgColorOverride
       ? String(parsed.bgColorOverrideChoice || "").trim()
       : "";
@@ -5503,9 +5541,15 @@
       if (suggested) bgBlendMode = suggested;
     }
 
+    // Explicit board preview flags let QA exercise motion in a theme sandbox.
+    // Without them the sandbox keeps its usual Ken Burns presentation.
+    const boardPreview = new URLSearchParams(location.search || "");
+    const previewMode = String(boardPreview.get("pres") || "").toLowerCase();
+    const previewSpot = boardPreview.get("spot");
     config = {
       title: parsed.title || config.title || "",
       themeName: parsed.themeName || config.themeName || "",
+      galaxyWelcome: galaxyWallpaper && bgOpacity > 0,
       spookyRoulette:
         parsed.spookyRoulette != null
           ? !!parsed.spookyRoulette
@@ -5514,6 +5558,10 @@
         parsed.holidayRoulette != null
           ? !!parsed.holidayRoulette
           : !!config.holidayRoulette,
+      holidayOutline:
+        parsed.holidayOutline != null
+          ? !!parsed.holidayOutline
+          : !!config.holidayOutline,
       mainColor: main,
       secondaryColor: secondary,
       bgColor: bgColor,
@@ -5584,7 +5632,9 @@
         parsed.familyPortrait !== undefined
           ? !!parsed.familyPortrait
           : !!config.familyPortrait,
-      presentationMode: parsePresentationMode(
+      presentationMode: ["encore", "kenburns", "slideshow", "static"].indexOf(previewMode) !== -1
+        ? previewMode
+        : parsePresentationMode(
         parsed.presentationMode != null
           ? parsed.presentationMode
           : config.presentationMode,
@@ -5602,9 +5652,9 @@
         "hard"
       ),
       encoreSpotlightColor: parseEncoreSpotlightColor(
-        parsed.encoreSpotlightColor != null
+        previewSpot || (parsed.encoreSpotlightColor != null
           ? parsed.encoreSpotlightColor
-          : config.encoreSpotlightColor,
+          : config.encoreSpotlightColor),
         "black"
       ),
       encoreBackgroundColor:
@@ -6398,11 +6448,14 @@
     els.stripesTrack.style.animationPlayState = "running";
   }
 
-  /** Apply animated BG pattern (currently "stripes" re-uses the announcement/drinks stripe anim). */
+  function isBackgroundPattern(raw) {
+    return isStripesPatternToken(raw) || /^theme$/i.test(String(raw).trim());
+  }
+
   function applyBgPattern() {
     const root = document.documentElement;
     const pat = config && config.bgPattern;
-    const isStripes = isStripesPatternToken(pat);
+    const isStripes = isBackgroundPattern(pat);
     let bp = els.bgPattern;
     let track = els.bgPatternTrack;
 
@@ -6451,6 +6504,19 @@
       }
     }
 
+    if (els.galaxy) window.tokiGalaxySky(els.galaxy,
+      !!config.bgOpacity && /galaxy-bg/i.test(config.bgImage || ""));
+    const lunarNight = track && window.TOKI_THEME_PATTERN(track, pat, config.themeName);
+    document.body.classList.toggle("lunar-night", !!lunarNight && !window.TOKI_THEME_PATTERN.isNewYear(config.themeName));
+    if (lunarNight) {
+      bp.hidden = false;
+      bp.style.display = "block";
+      bp.classList.add("active");
+      document.body.classList.remove("has-bg-pattern-stripes");
+      updateBgPatternAnimation(track);
+      return;
+    }
+
     // Board 4 frame stripes already own the only stripe animation.
     if (isDrinks && config.includeStripes) {
       hidePattern();
@@ -6483,15 +6549,25 @@
     if (!track) return;
     const mult = parseBgScrollSpeed(config && config.bgScrollSpeed, 1);
     const pat = config && config.bgPattern;
-    if (isStoreClosed() || !pat || !isStripesPatternToken(pat) || mult <= 0) {
+    window.TOKI_THEME_PATTERN.yearSpeed(track, mult);
+    if (isStoreClosed() || !pat || !isBackgroundPattern(pat) || mult <= 0) {
       track.style.animationPlayState = "paused";
       return;
     }
-    const periodPx = 186;
+    const periodPx = track.classList.contains("theme-tile") ? 1920 : 186;
     const speed = BASE_SCROLL_PX_PER_SEC * mult * STRIPE_SPEED_FACTOR;
     const duration = Math.max(0.5, periodPx / Math.max(0.01, speed));
+    if (track.classList.contains("theme-tile")) track.style.setProperty("--sky-period", duration * 5 + "s");
     track.style.animationDuration = duration + "s";
     track.style.animationPlayState = "running";
+    if (track.classList.contains("theme-tile")) {
+      // Align each repeating tile to wall time, independent of sheet load order.
+      const now = Date.now();
+      for (const layer of track.querySelectorAll(".lunar-gallery, .lunar-scene")) {
+        const pan = layer.getAnimations().find(a => a.animationName === "theme-pan");
+        if (pan) pan.currentTime = now % pan.effect.getTiming().duration;
+      }
+    }
   }
 
   // ---------- loaders ----------
@@ -7474,8 +7550,13 @@
       themes,
       isRevised ? settingsSelector : null
     );
-    let chosen = null;
-    if (selectedName) {
+    const sandboxTheme = lanternSandbox()
+      && themes.find(t => /lunar[\s_-]*new[\s_-]*year/i.test(cell(t.row, themeCols.themeName)));
+    const year = yearSandbox() || window.TOKI_THEME_PATTERN.isNewYear(selectedName);
+    let chosen = (yearSandbox() || galaxySandbox())
+      ? themes.find(t => /^(toki )?default$/.test(normalizeThemeKey(cell(t.row, themeCols.themeName))))
+      : sandboxTheme;
+    if (!chosen && selectedName) {
       const key = normalizeThemeKey(selectedName);
       chosen = themes.find(function (t) {
         return normalizeThemeKey(cell(t.row, themeCols.themeName)) === key;
@@ -7632,10 +7713,12 @@
 
     let spookyRoulette = false;
     let holidayRoulette = false;
+    let holidayOutline = false;
     if (isRevised) {
       const headers = rows[boardRowIndex - 1] || [];
       let colRoulette = -1;
       let colHoliday = -1;
+      let colOutline = -1;
       for (let c = 0; c < headers.length; c++) {
         const fold = String(headers[c] || "")
           .toLowerCase()
@@ -7644,6 +7727,8 @@
           colRoulette = c;
         } else if (fold === "holidayroulette") {
           colHoliday = c;
+        } else if (fold === "outlinedtext" || fold === "holidayoutline") {
+          colOutline = c;
         }
       }
       if (colRoulette < 0 && setCols.spookyRoulette != null) {
@@ -7652,11 +7737,17 @@
       if (colHoliday < 0 && setCols.holidayRoulette != null) {
         colHoliday = setCols.holidayRoulette;
       }
+      if (colOutline < 0 && setCols.holidayOutline != null) {
+        colOutline = setCols.holidayOutline;
+      }
       if (colRoulette >= 0) {
         spookyRoulette = parseYesNo(cell(boardRow, colRoulette), false);
       }
       if (colHoliday >= 0) {
         holidayRoulette = parseYesNo(cell(boardRow, colHoliday), false);
+      }
+      if (colOutline >= 0) {
+        holidayOutline = parseYesNo(cell(boardRow, colOutline), false);
       }
     }
 
@@ -7684,7 +7775,22 @@
       encoreBackgroundColor: encoreBackgroundColor,
       spookyRoulette: !!spookyRoulette,
       holidayRoulette: !!holidayRoulette,
+      holidayOutline: !!holidayOutline,
     };
+    if (year) {
+      theme.themeName = yearSandbox() ? "New Year Galaxy" : selectedName;
+      if (yearSandbox()) Object.assign(theme, { bgPattern: "Theme", bgImage: "", bgMode: "solid", bgScrollSpeed: 1 });
+    } else if (galaxySandbox()) {
+      Object.assign(theme, { bgPattern: null, bgImage: DEFAULT_BG_IMAGE, bgMode: "image",
+        bgOpacity: 1, bgBlur: 0, bgBlendMode: "normal" });
+    } else if (sandboxTheme) {
+      theme.bgPattern = "Theme";
+      theme.patternColor1Choice = "highlight color";
+      theme.patternColor2Choice = "secondary color";
+      theme.bgImage = "";
+      theme.bgMode = "solid";
+      theme.bgScrollSpeed = bgScrollSpeed || 1;
+    }
     tokiInfo(
       "Style theme:",
       isRevised ? "(revised)" : "(legacy)",
@@ -7693,6 +7799,8 @@
       theme.spookyRoulette ? "yes" : "no",
       "holidayRoulette",
       theme.holidayRoulette ? "yes" : "no",
+      "outlinedText",
+      theme.holidayOutline ? "yes" : "no",
       "main",
       theme.mainColor,
       "secondary",
@@ -7729,6 +7837,7 @@
     parsed.themeName = theme.themeName || parsed.themeName;
     parsed.spookyRoulette = !!theme.spookyRoulette;
     parsed.holidayRoulette = !!theme.holidayRoulette;
+    parsed.holidayOutline = !!theme.holidayOutline;
     parsed.mainColor = theme.mainColor;
     parsed.secondaryColor = theme.secondaryColor;
     parsed.highlight = theme.highlight;
@@ -9175,6 +9284,12 @@
           new Error("soft refresh: sheet fetch incomplete (offline?)")
         );
       }
+    }
+
+    // A successful HTTP response can still have an empty CSV body.
+    // Keep optional tabs independently clearable and allow header-only boards.
+    if (opts.soft && csv.main && csv.main.length === 0) {
+      throw new Error("soft refresh: empty board sheet");
     }
 
     if (!csv.main) {
@@ -15597,6 +15712,7 @@
    * Maps to Motion Style via presentationModeToStructureAndMotion().
    */
   function parsePresentationMode(raw, fallback) {
+    if (yearSandbox() || galaxySandbox() || lanternSandbox()) return "kenburns";
     const fb =
       fallback === "encore"
         ? "encore"
@@ -15637,14 +15753,15 @@
     return parseEncoreSpotlightType(raw, "hard");
   }
 
-  /** Style "Encore Spotlight Color": Black | Highlight */
+  /** Style "Encore Spotlight Color": Black | Highlight | Highlight Special */
   function parseEncoreSpotlightColor(raw, fallback) {
     const fb = fallback === "highlight" ? "highlight" : "black";
     if (raw === undefined || raw === null || String(raw).trim() === "") {
       return fb;
     }
     const s = String(raw).trim().toLowerCase();
-    if (s.indexOf("highlight") !== -1 || s.indexOf("special") !== -1) {
+    if (s.indexOf("special") !== -1) return "special";
+    if (s.indexOf("highlight") !== -1) {
       return "highlight";
     }
     if (s.indexOf("black") !== -1) return "black";
@@ -16205,6 +16322,7 @@
         return;
       }
       const dx = speed * dt;
+      if (els.galaxy.advanceSky) els.galaxy.advanceSky(dx, STAGE_W);
 
       // Keep both layers moving in lockstep during a crossfade so the blend
       // doesn't shear apart (old code only moved active + incoming, but
@@ -16764,7 +16882,7 @@
           }
 
           case "bgPattern": {
-            if (config.bgPattern && isStripesPatternToken(config.bgPattern)) {
+            if (config.bgPattern && isBackgroundPattern(config.bgPattern)) {
               return true;
             }
             const st = document.getElementById("stripes");
@@ -16945,7 +17063,7 @@
               return "override " + (config.bgColor || "solid");
             }
             if (!config.bgImage) {
-              if (config.bgPattern && isStripesPatternToken(config.bgPattern)) {
+              if (config.bgPattern && isBackgroundPattern(config.bgPattern)) {
                 return "none (pattern owns BG)";
               }
               return "none";
@@ -17966,7 +18084,7 @@
     });
 
     applyLastPaintOverlay(); // CSS defaults + immediate last-paint overlay so no Toki flash before sheet arrives; never write on boot
-    applyHalloweenMark(); // URL ?theme=Halloween or last-paint costume before sheet arrives
+    applyThemeMark(); // Preview or last saved theme before the sheet arrives
 
     _bootAt = Date.now();
     try {

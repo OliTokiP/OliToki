@@ -904,6 +904,7 @@
   }
 
   function christmasOn() {
+    if (root.TOKI_THEME_PATTERN?.isNewYear(currentTheme)) return false;
     var C = root.TOKI_CHRISTMAS;
     if (!C || typeof C.isChristmas !== "function") return false;
     if (typeof C.urlThemeOverride === "function") {
@@ -940,11 +941,102 @@
     return ART_BASE + slot + ".svg?v=" + ART_VER;
   }
 
+  // Closed previews can paint before the board receives its first Style event.
+  const previewTheme = new URLSearchParams(location.search).get("sandbox") === "newyear"
+    ? "New Year Galaxy" : "";
+  var currentTheme = previewTheme;
+  function lunarHours() {
+    const days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    const clock = m => (Math.floor(m/60)%12 || 12) + ":" +
+      String(m%60).padStart(2,"0") + (m%1440 < 720 ? " AM" : " PM");
+    const lines = ["Store Hours"];
+    for (let i = 0; i < hoursSchedule.length; i++) {
+      const row = hoursSchedule[i];
+      let label = days[row.day];
+      while (i+1 < hoursSchedule.length && hoursSchedule[i+1].openMin === row.openMin &&
+          hoursSchedule[i+1].closeMin === row.closeMin) i++;
+      if (hoursSchedule[i] !== row) label += "–" + days[hoursSchedule[i].day];
+      lines.push(label, clock(row.openMin) + " – " + clock(row.closeMin));
+    }
+    return lines.join("\n");
+  }
+
+  function syncLunar() {
+    let panel = $("lunar-closed");
+    const pattern = root.TOKI_THEME_PATTERN;
+    if (!closed || !pattern || pattern.isNewYear(currentTheme) || !pattern.fixedColors("theme", currentTheme)) {
+      if (panel) panel.remove();
+      return false;
+    }
+    if (!panel) {
+      panel = document.createElement("div");
+      panel.id = panel.className = "lunar-closed";
+      overlay.appendChild(panel);
+      pattern(panel, "theme", currentTheme);
+      const copy = document.createElement("div");
+      copy.className = slot === 4 ? "lunar-hours" : "lunar-letters";
+      if (slot === 4) {
+        const logo = document.createElement("img");
+        logo.src = "assets/olitoki-sheep.svg";
+        logo.alt = "OliToki";
+        copy.append(logo, document.createElement("span"));
+      }
+      panel.appendChild(copy);
+    }
+    const copy = slot === 4 ? panel.querySelector(".lunar-hours span") : panel.lastElementChild;
+    const text = slot === 4 ? lunarHours() : ["CL","OS","ED"][slot-1];
+    if (copy.textContent !== text) {
+      if (slot === 4) {
+        const lines = text.split("\n");
+        copy.style.fontSize = Math.min(86, 895 / (lines.length * 1.25 + 0.6)) + "px";
+        copy.textContent = "";
+        lines.forEach((line, i) => {
+          if (i) copy.append("\n");
+          const item = document.createElement("b");
+          item.textContent = line;
+          copy.append(item);
+        });
+      }
+      else {
+        copy.textContent = "";
+        for (const letter of text) {
+          const cell = document.createElement("span");
+          cell.textContent = letter;
+          copy.appendChild(cell);
+        }
+      }
+    }
+    return true;
+  }
+
   function syncArt() {
     if (!art) return;
-    var xmas = christmasOn();
+    var lunar = syncLunar();
+    art.style.display = lunar ? "none" : "";
+    var xmas = !lunar && christmasOn();
     if (overlay) overlay.classList.toggle("is-xmas", xmas);
-    var next = artSrc();
+    const year = root.TOKI_THEME_PATTERN?.isNewYear(currentTheme);
+    var next = year ? "assets/bgs/Galaxy/closed-" + slot + ".svg?v=3" : artSrc();
+    let hours = $("year-hours");
+    if (year && slot === 4) {
+      if (!hours) {
+        hours = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        hours.setAttribute("viewBox", "0 0 1920 1080");
+        hours.id = "year-hours";
+        overlay.appendChild(hours);
+      }
+      const lines = lunarHours().split("\n");
+      const size = Math.min(78, 468 / (lines.length * 1.2));
+      hours.style.fontSize = size + "px";
+      hours.textContent = "";
+      lines.forEach(function (line, i) {
+        const row = document.createElementNS(hours.namespaceURI, "text");
+        row.setAttribute("x", "987.89");
+        row.setAttribute("y", 439.79 + size * (1 + i * 1.2));
+        row.textContent = line.replace(/–/g, "-");
+        hours.appendChild(row);
+      });
+    } else if (hours) hours.remove();
     if (art.getAttribute("src") !== next) art.src = next;
     if (front) {
       if (xmas) {
@@ -1043,7 +1135,8 @@
       tickClosed();
       fetchHours();
     });
-    window.addEventListener("toki:theme-change", function () {
+    window.addEventListener("toki:theme-change", function (event) {
+      currentTheme = previewTheme || (event.detail && event.detail.themeName);
       lightColorCache = null;
       lightColorKey = "";
       syncArt();

@@ -241,11 +241,11 @@ body.theme-halloween #logo {
   height: 210px;
 }
 
-body.theme-halloween #logo .logo-mark {
+#logo .logo-mark[hidden] {
   display: none;
 }
 
-body.theme-halloween #logo .logo-costume {
+#logo .logo-costume:not([hidden]) {
   display: block;
 }
 
@@ -1036,6 +1036,21 @@ body.preview-wall #family-portrait-stage .family-portrait-veil {
 /* Highlight color: always normal blend (readable tint, not multiply mud) */
 #family-portrait-stage.encore-spot-color-highlight .family-portrait-veil {
   mix-blend-mode: normal;
+}
+
+/* New Year Encore: the moving phrase belongs to the veil paint only. The
+   radial mask preserves the spotlight opening and never reaches the backdrop. */
+#family-portrait-stage:is(.encore-spot-color-highlight, .encore-spot-color-special) .family-portrait-veil .year-scroll {
+  /* Crop the full board artboard. Veil overhang must never resize the rows. */
+  inset: var(--veil-extend, 20px) auto auto calc(var(--veil-extend, 20px) - var(--portrait-stage-left, 1071.9px));
+  width: 1920px;
+  height: 1080px;
+  --veil-hole-x: calc(var(--portrait-stage-left, 1071.9px) + var(--encore-hole-x, 424.05px));
+  --veil-hole-y: var(--encore-hole-y, 540px);
+  background: transparent !important;
+  -webkit-mask: radial-gradient(circle var(--encore-hole-paint-r, var(--encore-hole-r, 160px)) at var(--veil-hole-x) var(--veil-hole-y), transparent 0 99%, #000 100%);
+  mask: radial-gradient(circle var(--encore-hole-paint-r, var(--encore-hole-r, 160px)) at var(--veil-hole-x) var(--veil-hole-y), transparent 0 99%, #000 100%);
+  pointer-events: none;
 }
 
 #family-portrait-stage.encore-spot-soft.encore-spot-color-highlight.is-dimmed
@@ -2139,13 +2154,19 @@ body.encore-wallpaper-parked .family-portrait-bg-img {
   display: none !important;
 }
 
+/* Cover the 2203px stage diagonal plus 186px of travel on either side.
+   Trim two full periods from each vertical edge to preserve stripe phase.
+   Theme tiles override these bounds in theme-pattern.css. */
+.board-drinks #stripes-track,
+#bg-pattern-track {
+  width: 2304px;
+  height: 2712px;
+  left: calc(50% - 1152px);
+  top: calc(50% - 1356px);
+}
+
 .board-drinks #stripes-track {
   position: absolute;
-  /* Oversized so rotation + scroll never show the tile edges */
-  width: 320%;
-  height: 320%;
-  left: -110%;
-  top: -110%;
   background-image: repeating-linear-gradient(
     to bottom,
     var(--stripe-1) 0,
@@ -2202,10 +2223,6 @@ body.encore-wallpaper-parked .family-portrait-bg-img {
 
 #bg-pattern-track {
   position: absolute;
-  width: 320%;
-  height: 320%;
-  left: -110%;
-  top: -110%;
   background-image: repeating-linear-gradient(
     to bottom,
     var(--bg-pattern-1) 0,
@@ -3599,3 +3616,15 @@ body.textbox-wireframes #stage .announcement-md-td,
 body.textbox-wireframes #stage .new-sticker-label {
   outline: 1px solid rgba(255, 255, 255, 0.9);
 }
+
+#holiday-roulette.lunar-playing {
+  background: transparent;
+  color: #fff1ce;
+  font-family: "Yuji Syuku", serif;
+}
+#holiday-roulette.lunar-playing > :not(.lunar-copy) { display: none; }
+.lunar-trace { position: absolute; inset: 0; color: #fff1ce; }
+body.lunar-wish #stage > :not(#bg-pattern):not(#galaxy):not(#holiday-roulette):not(#closed-status) {
+  filter: opacity(var(--menu-visibility, 1)) !important;
+}
+body.lunar-wish #bg-pattern.active { display: block !important; opacity: 1 !important; }

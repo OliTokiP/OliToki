@@ -1,0 +1,234 @@
+#bg-pattern-track.theme-tile,
+.preview-pattern-track.theme-tile {
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 1;
+  background: linear-gradient(#060e24, #112c54 58%, #365379 90%);
+  transform: none;
+  animation-name: none;
+}
+.lunar-scene, .lunar-gallery {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 200%;
+  height: 100%;
+  background-size: 50% 100%;
+  animation: theme-pan linear infinite;
+  animation-duration: inherit;
+  animation-play-state: inherit;
+}
+.lunar-scene {
+  animation-name: theme-pan, starlight;
+  animation-duration: var(--sky-period, 450s), 5s;
+}
+.lunar-events {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 50%;
+  animation: sky-minute 60s linear infinite;
+  animation-play-state: inherit;
+}
+.lunar-events svg {
+  position: absolute;
+  top: 10%;
+  left: 68%;
+  width: 8%;
+  color: #fff1ce;
+  opacity: 0;
+}
+:is(.lunar-events, .lunar-flight) i {
+  position: absolute;
+  opacity: 0;
+  width: 11%;
+  height: 4px;
+  transform-origin: left center;
+}
+:is(.lunar-events, .lunar-flight) i::before, :is(.lunar-events, .lunar-flight) i::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, white, #ffdc95 16%, #97ccff88 55%, transparent);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+:is(.lunar-events, .lunar-flight) i::after {
+  inset: -2px auto auto -4px;
+  width: 8px;
+  height: 8px;
+  clip-path: none;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 0 5px 2px #fff1bd, 0 0 14px 4px #87baff;
+}
+@keyframes sky-minute {
+  from { outline-offset: 0; }
+  to { outline-offset: 0; }
+}
+@keyframes starlight {
+  0%, 100% { opacity: .72; }
+  50% { opacity: 1; }
+}
+@keyframes theme-pan {
+  from { transform: translate3d(0,0,0); }
+  to { transform: translate3d(-50%,0,0); }
+}
+
+body.lunar-night #disclaimer {
+  color: #fff;
+  text-shadow: 0 1px 3px #060e24;
+}
+
+.lunar-closed {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(#060e24, #112c54 58%, #365379 90%);
+  color: #fff1ce;
+  font-family: "Yuji Syuku", serif;
+}
+.lunar-closed .lunar-scene { animation: starlight 5s infinite; }
+.lunar-closed .lunar-gallery { width: 100%; animation: none; }
+.lunar-closed .lunar-gallery svg { width: 100%; height: 100%; }
+.lunar-letters, .lunar-hours {
+  position: absolute;
+  inset: 7% 0 18%;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  white-space: pre;
+  font-size: 650px;
+  line-height: 1;
+  text-shadow: 0 6px 12px #060e24;
+}
+.lunar-hours {
+  inset: 0 70px 0 80px;
+  grid-template-columns: 680px 1007px;
+  justify-content: space-between;
+  text-align: left;
+  white-space: normal;
+}
+.lunar-hours > span {
+  width: 100%;
+  height: 86%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.lunar-hours b { white-space: nowrap; font-weight: inherit; }
+.lunar-hours b:first-child { font-size: 1.55em; }
+#closed-status .lunar-hours img { position: static; width: 100%; height: auto; }
+/* Equal letter centers across the seams of the three 1920px boards. */
+.lunar-letters {
+  grid-template-columns: repeat(2, 1fr);
+  font-size: 950px;
+  transform: translateY(-160px);
+}
+.lunar-letters span { transform: scaleX(1.32); }
+
+.lunar-flight { position: absolute; inset: 0; }
+
+
+.galaxy-chart { display: none; }
+body:not(.preview-wall):not(.store-closed):not(.ann-solid-bg):not(.encore-solid-bg):not(.holiday-roulette-on)
+.galaxy-stars:not(.encore-scaffold-bg):not(.is-solid) > .galaxy-chart {
+  display: block;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+}
+.galaxy-chart svg {
+  position: absolute;
+  width: 12%;
+  height: 18%;
+  left: 0;
+  fill: #effaff;
+  filter: drop-shadow(0 0 1.5px #86caff);
+}
+.sky-spark { animation: galaxy-twinkle 4.3s ease-in-out infinite; }
+@keyframes galaxy-twinkle {
+  0%, 100% { opacity: .72; }
+  42% { opacity: 1; }
+}
+.galaxy-chart::after {
+  content: "";
+  position: absolute;
+  left: var(--flight-start);
+  top: 1%;
+  width: 14%;
+  height: 2%;
+  background: radial-gradient(ellipse 6% 50% at 5% 50%, white 18%, #aeedffbb 45%, transparent),
+    linear-gradient(90deg, white, #9cdeffbb 45%, transparent) right center / 95% 18% no-repeat;
+  animation: galaxy-flight 24s linear infinite;
+}
+.galaxy-chart.sky-demo::after { animation-delay: -.24s; }
+@media (prefers-reduced-motion: reduce) {
+  .galaxy-chart:not(.sky-demo) { display: none !important; }
+}
+@keyframes galaxy-flight {
+  0% { opacity: 0; transform: translate(0,0) rotate(-22deg); }
+  1%, 4% { opacity: 1; }
+  6%, 100% { opacity: 0; transform: translate(-210%,950%) rotate(-22deg); }
+}
+
+/* Galaxy Welcome Splash. PDF order is sky, black face, constellation, outlines. */
+#holiday-roulette.galaxy-playing { background: #000; }
+#holiday-roulette.galaxy-playing > :not(.galaxy-welcome) { display: none; }
+.galaxy-welcome, .welcome-sky, .welcome-art, .welcome-stars, .galaxy-welcome svg {
+  position: absolute;
+  inset: 0;
+}
+.welcome-sky {
+  top: -200px;
+  bottom: auto;
+  height: 1280px;
+}
+.welcome-sky::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: .77;
+  background: url("../assets/bgs/Galaxy/galaxy-bg-sm.webp") center / cover;
+}
+:is([data-board="2"], [data-board="4"]) .welcome-sky { top: 0; }
+:is([data-board="2"], [data-board="4"]) .welcome-sky::before { transform: rotate(180deg); }
+.galaxy-welcome svg { fill: #000; }
+.galaxy-welcome svg.welcome-gold { fill: #ffb703; }
+.welcome-stars { background: center / contain no-repeat; inset: auto; transform: rotate(var(--tilt)); }
+[data-board="1"] .welcome-stars { left: 178px; top: 211px; width: 580px; height: 791px; --tilt: -20.87deg; }
+[data-board="2"] .welcome-stars { left: 1193px; top: 131px; width: 536px; height: 738px; --tilt: 18.53deg; }
+[data-board="3"] .welcome-stars { left: 178px; top: 350px; width: 872px; height: 704px; --tilt: 11.07deg; }
+[data-board="4"] .welcome-stars { left: 1134px; top: 35px; width: 729px; height: 552px; --tilt: -6.27deg; }
+
+.year-scroll { position: absolute; inset: 0; overflow: hidden; }
+.year-scroll > div {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
+  transform: rotate(-4.316deg);
+}
+.year-scroll > div > div {
+  left: -76.7%;
+  top: -9.55%;
+  position: absolute;
+  display: flex;
+  width: 304.5%;
+  animation: year-row 10s steps(125) infinite;
+}
+.year-scroll svg { width: 25%; flex: none; }
+@keyframes year-row { to { transform: translateX(-25%); } }
+#year-hours {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  font: italic 900 78px "Poppins", sans-serif;
+  fill: black;
+}
+body.store-closed #stage > #holiday-roulette.is-visible {
+  visibility: visible !important;
+  z-index: 41;
+}
+.year-scroll, .year-scroll div { animation-play-state: inherit; }

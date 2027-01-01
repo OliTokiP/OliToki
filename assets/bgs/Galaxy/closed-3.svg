@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" version="1.1" width="1920" height="1080" viewBox="0 0 1920 1080">
+<defs>
+<clipPath id="clip_1">
+<path transform="matrix(1,0,0,-1,0,1080)" d="M0 1080H1920V0H0Z"/>
+</clipPath>
+</defs>
+<g>
+<g inkscape:groupmode="layer" inkscape:label="BG">
+</g>
+<g inkscape:groupmode="layer" inkscape:label="Frame and Toki">
+</g>
+<g inkscape:groupmode="layer" inkscape:label="Food photos">
+</g>
+<g inkscape:groupmode="layer" inkscape:label="Menu - Poppins">
+<path transform="matrix(1,0,0,-1,0,0)" d="M0 0V-1080Z" fill="#26bbcb"/>
+<path transform="matrix(1,0,0,-1,0,1080)" d="M0 0H1920V1080H0Z"/>
+<g clip-path="url(#clip_1)">
+<path transform="matrix(1,0,0,-1,0,1080)" d="M3840 0H1920V1080H3840Z" fill="#ffb703"/>
+<path transform="matrix(1,0,0,-1,845.0017,916.3651)" d="M0 0V252.045H-366.428V288.376H-37.825V521.121H-366.428V557.452H0V809.497H-757.679V0ZM-795.504 809.497C-795.504 829.933-778.956 845.828-757.679 845.828H0C21.276 845.828 37.825 829.933 37.825 809.497V500.685C37.825 480.249 21.276 464.354 0 464.354V288.376C21.276 288.376 37.825 272.482 37.825 252.045V-56.767C37.825-77.203 21.276-93.098 0-93.098H-757.679C-778.956-93.098-795.504-77.203-795.504-56.767Z" fill="#ffffff"/>
+<path transform="matrix(1,0,0,-1,0,1080)" d="M1415.422 364.59H1376.414V775.583H1415.422ZM985.164 163.635H1532.443C1710.929 163.635 1810.219 274.898 1824.403 411.139 1836.224 521.267 1836.224 618.906 1824.403 729.034 1810.219 861.87 1710.929 973.132 1532.443 973.132H985.164ZM1532.443 1009.463C1733.387 1009.463 1845.68 883.44 1862.228 732.441 1868.138 676.809 1870.503 624.583 1870.503 570.087 1870.503 516.726 1868.138 404.327 1862.228 350.966 1843.316 198.83 1731.023 70.537 1532.443 70.537H985.164C963.888 70.537 947.339 86.432 947.339 106.868V973.132C947.339 993.568 963.888 1009.463 985.164 1009.463Z" fill="#ffffff"/>
+</g>
+</g>
+</g>
+</svg>

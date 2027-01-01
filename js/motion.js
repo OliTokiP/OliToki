@@ -1314,6 +1314,7 @@
         "encore-spot-hard-shadow",
         "encore-spot-soft",
         "encore-spot-color-highlight",
+        "encore-spot-color-special",
         "encore-spot-color-black"
       );
       if (spec.clearVars) {
@@ -1322,14 +1323,16 @@
       return;
     }
     var type = spec.type || "hard";
-    var colorMode = spec.colorMode === "highlight" ? "highlight" : "black";
+    var colorMode = spec.colorMode === "special" ? "special" :
+      spec.colorMode === "highlight" ? "highlight" : "black";
     var hard = type === "hard" || type === "hard_shadow";
     stage.classList.toggle("encore-spot-hard", hard);
     stage.classList.toggle("encore-spot-hard-shadow", type === "hard_shadow");
     stage.classList.toggle("encore-spot-soft", type === "soft");
     stage.classList.toggle("encore-spot-color-highlight", colorMode === "highlight");
+    stage.classList.toggle("encore-spot-color-special", colorMode === "special");
     stage.classList.toggle("encore-spot-color-black", colorMode === "black");
-    if (colorMode === "highlight") {
+    if (colorMode !== "black") {
       if (spec.veilHex) {
         stage.style.setProperty("--encore-veil-color", spec.veilHex);
       } else if (!spec.preserveVeil || !stage.style.getPropertyValue("--encore-veil-color")) {
